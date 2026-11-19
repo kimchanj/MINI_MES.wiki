@@ -1,51 +1,282 @@
--- 2) 지금 돌고 있는 것 (RUNNING 이 오래 남아 있으면 비정상 종료 의심: 쉘이 종료 시 FAIL 로 정리함)
-SELECT * 
---RUN_ID, MODE_NM, FROM_DT, TO_DT, DAYS_DONE, START_TIME, ROUND((SYSDATE - START_TIME) * 1440) AS RUNNING_MIN
-  FROM MATL_RPT.VERIFY_RUN_LOG WHERE STATUS = 'RUNNING';
+# 정합성 대사 프로세스 가이드 (의사코드로 보는 전체 로직)
 
-RUN_ID	FROM_DT	TO_DT	MODE_NM	TABLES_TXT	DELAY_SEC	RESUME_YN	STATUS	DAYS_DONE	DAYS_SKIP	DIFF_SHIPS	ERR_CNT	MESSAGE	HOST_NAME	START_TIME	END_TIME
-VERIFY_20261119_133059	2026-10-01 00:00:00.000	2026-11-01 00:00:00.000	scan	ALL	3	N	RUNNING	38	0	97	0	[NULL]	dprmatld01	2026-11-19 13:30:59.000	[NULL]
+대상 파일: `run_verify.sh`(쉘), `verify_run.sql`(본체). 이 문서는 코드를 읽기 전에 "무슨 순서로, 무엇을, 왜 하는지"를 한 번에 파악하기 위한 것이다. 의사코드는 실제 코드를 읽기 쉽게 줄인 것이며, 함수 이름은 `verify_run.sql` 의 프로시저 이름과 같다.
 
--- 3) 소요 시간 측정: 테이블별 일당 평균/최대 (scan 한 달을 돌린 뒤 연 단위 시간 예측)
---    EST_YEAR_HOURS = 일 평균 초 x 365 / 3600 (SHIP_DATE 가 없는 날도 포함한 평균이라 대략치)
-SELECT TABLE_NM, COUNT(*) AS DAYS, ROUND(AVG(ELAPSED_SEC), 1) AS AVG_SEC, ROUND(MAX(ELAPSED_SEC), 1) AS MAX_SEC,
-       ROUND(SUM(ELAPSED_SEC) / 60, 1) AS TOTAL_MIN,
-       ROUND(AVG(ELAPSED_SEC) * 365 / 3600, 1) AS EST_YEAR_HOURS
-  FROM MATL_RPT.V_VERIFY_CNT_LATEST
- WHERE VERIFY_DT >= DATE '2026-10-01' AND VERIFY_DT < DATE '2026-12-01'     -- 측정한 구간으로 수정
- GROUP BY TABLE_NM
- ORDER BY TABLE_NM;
+## 0. 이 도구가 하는 일 (한 문장)
 
-TABLE_NM	DAYS	AVG_SEC	MAX_SEC	TOTAL_MIN	EST_YEAR_HOURS
-MAT_MATERIAL_UNIT	14	8.1	14.5	1.9	0.8
-MAT_SHIPMENT	14	2	3.9	0.5	0.2
-MAT_VALUE	13	187.5	252.5	40.6	19
+AS-IS(DR, `YMS_DR`)와 TO-BE(DBaaS, `MATL_RPT`)의 `MAT_SHIPMENT`, `MAT_MATERIAL_UNIT`, `MAT_VALUE`를 **SHIP_ID 기준으로, 하루씩** 비교해서 **다른 것만 로그 테이블에 남긴다.** 업무 테이블은 읽기만 하고 절대 수정하지 않는다.
 
+## 1. 전체 그림
 
--- 4) 가장 오래 걸린 일자 (DR 부하/파티션 이슈 확인)
-SELECT * FROM (
-  SELECT VERIFY_DT, TABLE_NM, SRC_CNT, TGT_CNT, ELAPSED_SEC, RESULT, RUN_ID
-    FROM MATL_RPT.V_VERIFY_CNT_LATEST ORDER BY ELAPSED_SEC DESC NULLS LAST
-) WHERE ROWNUM <= 20;
+```
+[사용자]  ./run_verify.sh 2026-10-01 2026-12-01
+     │
+     ▼
+[run_verify.sh]  기간을 "월" 단위로 쪼개서, 월마다 3단계를 순서대로 호출
+     │
+     │   10월:  scan ──▶ detail ──▶ recheck
+     │   11월:  scan ──▶ detail ──▶ recheck
+     ▼
+[verify_run.sql]  (sqlplus 로 한 번에 한 단계씩 실행)
+     │
+     ├─ scan    : 하루 x 테이블마다 "SHIP 지문"을 DR 과 DBaaS 에서 만들어 비교
+     │            → 어느 SHIP 이 다른지 찾는다.   (결과: VERIFY_CNT_LOG, VERIFY_SHIP_LOG)
+     ├─ detail  : scan 이 찾은 SHIP 만 행을 가져와 컬럼 단위로 비교하고 원인을 분류
+     │            → 어느 컬럼이 어떻게 다른지.   (결과: VERIFY_DIFF_DETAIL, SHIP_LOG 의 원인)
+     └─ recheck : 24시간 지난 OPEN SHIP 을 다시 비교 → 같아졌으면 RESOLVED
+```
 
-VERIFY_DT	TABLE_NM	SRC_CNT	TGT_CNT	ELAPSED_SEC	RESULT	RUN_ID
-2026-10-07 00:00:00.000	MAT_VALUE	15,676,230	15,676,230	252.5	OK	VERIFY_20261119_133059
-2026-10-02 00:00:00.000	MAT_VALUE	11,981,363	11,981,363	242.8	OK	VERIFY_20261119_133059
-2026-10-12 00:00:00.000	MAT_VALUE	9,436,776	9,436,776	234.3	OK	VERIFY_20261119_133059
-2026-10-01 00:00:00.000	MAT_VALUE	9,196,452	9,196,452	223.6	OK	VERIFY_20261119_133059
-2026-10-08 00:00:00.000	MAT_VALUE	6,599,164	6,599,164	222	OK	VERIFY_20261119_133059
-2026-10-09 00:00:00.000	MAT_VALUE	5,895,474	5,895,474	215.2	OK	VERIFY_20261119_133059
-2026-11-16 00:00:00.000	MAT_VALUE	4,374,569	4,374,569	176.7	OK	VERIFY_20261119_125526
-2026-10-06 00:00:00.000	MAT_VALUE	15,278,381	15,278,381	168	OK	VERIFY_20261119_133059
-2026-10-03 00:00:00.000	MAT_VALUE	166,934	166,934	160.5	OK	VERIFY_20261119_133059
-2026-10-10 00:00:00.000	MAT_VALUE	293,359	293,359	157.1	OK	VERIFY_20261119_133059
-2026-10-11 00:00:00.000	MAT_VALUE	571,745	571,745	149.2	OK	VERIFY_20261119_133059
-2026-10-04 00:00:00.000	MAT_VALUE	55,538	55,538	131.4	OK	VERIFY_20261119_133059
-2026-10-05 00:00:00.000	MAT_VALUE	7,085,660	7,085,660	103.8	OK	VERIFY_20261119_133059
-2026-10-01 00:00:00.000	MAT_MATERIAL_UNIT	79,981	79,981	14.5	DIFF	VERIFY_20261119_133059
-2026-10-07 00:00:00.000	MAT_MATERIAL_UNIT	122,028	122,028	14.1	DIFF	VERIFY_20261119_133059
-2026-10-13 00:00:00.000	MAT_MATERIAL_UNIT	107,519	107,519	13.5	DIFF	VERIFY_20261119_133059
-2026-10-06 00:00:00.000	MAT_MATERIAL_UNIT	133,777	133,777	12.7	DIFF	VERIFY_20261119_133059
-2026-10-12 00:00:00.000	MAT_MATERIAL_UNIT	83,815	83,815	10.3	DIFF	VERIFY_20261119_133059
-2026-10-02 00:00:00.000	MAT_MATERIAL_UNIT	88,105	88,105	10.2	DIFF	VERIFY_20261119_133059
-2026-10-08 00:00:00.000	MAT_MATERIAL_UNIT	51,075	51,075	7.7	DIFF	VERIFY_20261119_133059
+세 단계를 나누는 이유는 한 가지다. **싼 것(지문 비교)으로 먼저 범위를 좁히고, 비싼 것(행 단위 비교)은 좁혀진 SHIP 에만 쓴다.**
+
+## 2. 테이블 지도 (10개 = 결과 로그 3 + 내부 작업용 7)
+
+| 구분 | 테이블 | 누가 쓰나 | 한 줄 의미 |
+|---|---|---|---|
+| 결과 로그 | `VERIFY_CNT_LOG` | scan | 하루 x 테이블 1줄. DR 몇 건, DBaaS 몇 건, 차이 SHIP 몇 개 (차이 없어도 한 줄) |
+| 결과 로그 | `VERIFY_SHIP_LOG` | scan, detail, recheck | 차이 있는 SHIP 1줄. 종류, 원인, 상태 |
+| 결과 로그 | `VERIFY_DIFF_DETAIL` | detail | 어느 컬럼이 DR 에서 무엇, DBaaS 에서 무엇 |
+| 내부 | `VERIFY_RUN_LOG` | 모든 단계 | 월 x 단계별 실행 상태(RUNNING/DONE...). 쉘이 읽는다 |
+| 내부 | `VERIFY_COL_MAP` | 설치 SQL | 비교할 컬럼 목록과 컬럼 묶음(청크) 번호 |
+| 내부 | `VERIFY_SHIP_STG` | scan | 양쪽 집계 결과를 나란히 놓는 임시 자리 (끝나면 비움) |
+| 내부 | `VERIFY_SHP_SRC/TGT`, `VERIFY_UNIT_SRC/TGT` | detail | 차이 난 SHIP 의 DR 행/DBaaS 행을 임시로 담는 자리 |
+| 제어 | `SYNC_CONTROL` (NAME='VERIFY') | 사람 | 킬 스위치. ENABLED='N' 이면 중단 |
+
+## 3. 꼭 알아야 할 개념 5가지
+
+1. **SHIP**: 파일 하나가 들어온 단위. 하나의 SHIP 에 UNIT 행이 수십 개, VALUE 행이 수천 개 달려 있다. 비교의 기본 단위가 SHIP 이다.
+2. **지문(해시)**: 한 SHIP 의 모든 행/컬럼을 이어 붙여 `ORA_HASH` 로 숫자로 만든 것. 내용이 한 글자라도 다르면 숫자가 달라진다. 행을 DR 에서 가져오는 대신 **숫자만** 가져오므로 빠르다.
+3. **청크(컬럼 묶음)**: 컬럼을 이어 붙인 글자 수가 4,000바이트를 넘으면 오류가 나므로, 컬럼을 묶음(최대 12개)으로 나눠 묶음마다 지문을 만든다. `DIFF_CHUNKS` 는 "다른 묶음 번호"일 뿐 컬럼 번호가 아니다. 컬럼 이름은 `VERIFY_DIFF_DETAIL` 에서 본다.
+4. **DIFF_TYPE**: `ONLY_SRC`(DR 에만) / `ONLY_TGT`(DBaaS 에만) / `CNT_DIFF`(건수 다름) / `HASH_DIFF`(건수 같고 값 다름).
+5. **하루 x 테이블 = 트랜잭션 1개**: 한 단위가 실패하면 그 단위만 롤백하고 다음으로 넘어간다.
+
+## 4. 쉘 (`run_verify.sh`) 의사코드
+
+```
+입력: FROM_DATE, TO_DATE(미포함)       환경변수: RESUME(0/1), STOP_AT(HH:MM)
+상단 변수: DELAY_SEC=3, TIMEOUT_SEC=86400, BENIGN_ORA_CODES=ORA-28001|28002|28011
+
+[준비]
+  인자/환경 검사 (날짜 형식, RESUME, STOP_AT, 비밀번호 채움, sqlplus, SQL 파일)  → 틀리면 exit 2
+  TO_DATE = min(TO_DATE, 오늘)            # 오늘 데이터는 배치 반영 중이라 제외
+  STOP_AT 이 있으면 "지금 이후 처음 오는 HH:MM" 을 절대 시각 STOP_DT 로 변환
+  RUN_ID = "VERIFY_" + 현재시각
+  로그 파일 열기 (~/migration/log/RUN_ID_verify.log) / 동시 실행 방지 락 (이미 실행 중이면 exit 9)
+
+[본 실행]
+  CUR = FROM_DATE
+  while CUR < TO_DATE:
+      NXT = min(CUR 다음 달 1일, TO_DATE)            # 월 경계로 자름
+      for MODE in [scan, detail, recheck]:
+          if STOP_AT 시각을 지났다: exit 6            # 단계 사이에서만 확인
+          sqlplus 로 verify_run.sql 호출 (RUN_ID, MODE, CUR, NXT, DELAY_SEC, RESUME, STOP_DT)
+              - 입력은 /dev/null 로 막아 대기 방지, TIMEOUT_SEC 넘으면 강제 종료
+              - 출력은 변수에 담았다가 로그에 찍음 (단계가 끝나야 화면에 나옴)
+          출력에 비밀번호 만료 경고(BENIGN_ORA_CODES)가 있으면 [WARN] 한 줄만 남기고 무시
+          그 외 ORA-/PLS- 가 있으면 [INFO] 로 보여줌
+          STATUS = SELECT STATUS FROM VERIFY_RUN_LOG WHERE RUN_ID, CUR, MODE     # ★ 성공 여부는 출력이 아니라 이 테이블로 판단
+          if STATUS == RUNNING: FAIL 로 정리 (비정상 종료)
+          if MODE == scan: 테이블별 요약(일수, ok, diff, err, 평균 초) 출력
+          match STATUS:
+              DONE        → 계속
+              DONE_DIFF   → 차이 있음 표시(HAS_DIFF) 후 계속
+              DONE_ERR    → 오류 있음 표시(HAS_ERR) 후 계속
+              STOPPED     → exit 5      # 킬 스위치
+              STOPPED_TIME→ exit 6      # STOP_AT 도달
+              FAIL        → exit 4(시간 초과) 또는 exit 1
+              그 외       → exit 1      # 결과를 알 수 없음 (접속/권한/SQL 파일 확인)
+      CUR = NXT
+
+[종료 코드]  HAS_ERR → 1,  HAS_DIFF → 3,  아니면 0
+```
+
+핵심 두 가지: **(1) 월 단위로 쪼개고, (2) 성공 여부는 sqlplus 출력이 아니라 `VERIFY_RUN_LOG` 로 판단한다.**
+
+## 5. SQL (`verify_run.sql`) 의사코드
+
+### 5-1. 시작 (main)
+
+```
+main():
+    모드가 scan/detail/recheck 인지, TO > FROM 인지 검사
+    init_tables()        # 컬럼 맵을 읽어 테이블별 "지문 SQL" 을 조립한다 (5-2)
+    run_start()          # VERIFY_RUN_LOG 에 RUNNING 한 줄 (별도 트랜잭션)
+
+    for 일자 in FROM ~ TO (하루씩, 오름차순):
+        for 테이블 in [SHIPMENT, UNIT, VALUE]:
+            if 킬 스위치 N 이거나 STOP_DT 시각 지남:  상태=STOPPED(또는 STOPPED_TIME), 루프 종료
+            try:
+                모드에 따라 do_scan / do_detail / do_recheck (일자, 테이블)
+                연속오류횟수 = 0
+                일을 했으면: run_update() 기록, DELAY_SEC 만큼 쉼 (DR 부하 완화)
+            except 오류:
+                ROLLBACK, DB 링크 닫기, 오류 기록(scan 이면 CNT_LOG 에 ERROR 한 줄)
+                연속오류횟수 += 1
+                if 연속오류횟수 >= 3:  상태=FAIL, 루프 종료
+
+    최종 상태 = 오류가 있으면 DONE_ERR / scan 이면서 차이 SHIP 이 있으면 DONE_DIFF / 아니면 DONE
+    run_update(최종 상태)
+```
+
+### 5-2. 지문을 만드는 방법 (init_tables, hash_part, add_chunk)
+
+```
+init_tables():
+    테이블 3개를 정의: 이름, DR 쪽 이름(@YMS_DR), 행 키(SHIPMENT=SHIP_ID, UNIT=MATERIAL_UNIT_ID, VALUE=없음)
+    for 테이블 in 3개:
+        컬럼 맵(COMPARE_YN='Y')에서 컬럼을 청크 번호, 순서대로 읽는다
+        for 청크 in 청크들:
+            컬럼값을 구분문자(CHR(31))로 이어 붙인 식을 만든다
+                문자   : NVL(컬럼, '~')                       ← NULL 은 '~' 로
+                숫자   : NVL(REPLACE(TO_CHAR(컬럼,'TM9'), ',', '.'), '~')   ← 표기 통일
+                날짜   : NVL(TO_CHAR(컬럼,'YYYYMMDDHH24MISS'), '~')
+                CLOB   : 길이 + 앞 1000자
+            청크 하나의 지문식 = SUM(ORA_HASH( 이어 붙인 식 ))    # 행마다 해시 → SHIP 안에서 합계
+        결과 SQL 조각을 저장:  G1..Gn 컬럼 목록, 집계식, "청크 불일치 조건", "다른 청크 번호 목록식"
+```
+
+양쪽(DR, DBaaS)이 **같은 식**을 쓰므로 값이 같으면 숫자가 같다. 숫자 형식을 통일하는 이유는 값이 같은데 표기 차이로 다르다고 나오는 것을 막기 위해서다.
+
+### 5-3. scan: 하루 x 테이블 하나
+
+```
+do_scan(테이블, 일자):
+    if RESUME=1 이고 이미 OK/DIFF 결과가 있다:  건너뜀 (resume 은 scan 전용)
+
+    임시 자리(STG)에서 이 일자/테이블 흔적 삭제
+
+    ① DR 에서 집계해 가져온다 (한 번의 쿼리, DB 링크)
+         SELECT SHIP_ID, COUNT(*), SUM(ORA_HASH(청크1)), ..., SUM(ORA_HASH(청크n))
+           FROM DR테이블
+          WHERE SHIP_DATE >= 일자 AND SHIP_DATE < 일자+1       ← 날짜 리터럴로 파티션 프루닝
+          GROUP BY SHIP_ID
+       → SHIP 당 한 줄이 STG 에 'SRC' 로 들어옴.   COMMIT (원격 읽기 종료)
+    ② DBaaS 에서 같은 집계 → STG 에 'TGT'
+    ③ 합계(건수 합, SHIP 수)
+    ④ STG 안에서 SHIP_ID 로 FULL OUTER JOIN 해 "다른 SHIP" 만 골라냄
+         DR 에만 있다           → ONLY_SRC
+         DBaaS 에만 있다         → ONLY_TGT
+         건수가 다르다           → CNT_DIFF
+         건수 같고 청크 값이 다름 → HASH_DIFF   (다른 청크 번호들을 DIFF_CHUNKS 에 기록)
+    ⑤ 골라낸 SHIP 마다 upsert_ship()  (아래)
+    ⑥ CNT_LOG 에 한 줄 (차이 SHIP 0개면 OK, 있으면 DIFF) + STG 삭제 + COMMIT
+
+upsert_ship(SHIP, 종류):
+    이미 같은 (테이블, SHIP, 종류, 일자) 줄이 있으면:
+        건수/마지막 확인 시각만 갱신. 단, RESOLVED 였다면 OPEN 으로 되돌리고 원인/상세를 초기화
+    없으면:
+        SHIP 정보(SHIP_DATE, M_TYPE, 공급사, 소재, PO, 파일명)를 DBaaS→없으면 DR 에서 찾아 새 줄 INSERT
+        (STATUS=OPEN, DETAIL_DONE=N, FIRST_SEEN=지금)
+```
+
+### 5-4. detail: 차이 난 SHIP 만 자세히
+
+```
+do_detail(테이블, 일자):
+    A) ONLY_SRC / ONLY_TGT (삭제·누락) 처리:                  # DETAIL_DONE='N' 인 것만
+         반대편에 같은 SHIP 이 "다른 SHIP_DATE" 로 있으면 원인=DATE_MOVED, 아니면 원인을 비워 둠
+         (삭제 원인은 현업이 CHECK_NOTE 에 적는다)
+    B) 테이블이 VALUE 이면:  CNT/HASH 차이는 DETAIL_DONE='Y' 로만 표시하고 끝   # 컬럼 상세 없음
+    C) SHIPMENT / UNIT:  CNT_DIFF, HASH_DIFF 이면서 DETAIL_DONE='N' 인 SHIP 들을 모은다
+         200개씩 묶어서 detail_batch(묶음)  (묶음 끝날 때마다 중단 조건 확인)
+
+detail_batch(SHIP 목록 최대 200개):
+    이 SHIP 들의 이전 상세는 지우고, 임시 테이블(SRC/TGT)을 비운다
+    DR 에서 이 SHIP 들의 행을 가져와 SRC 에 넣음 → COMMIT (원격 읽기 종료)
+    DBaaS 에서 이 SHIP 들의 행을 TGT 에 넣음
+    for 컬럼 in 비교 컬럼(키 컬럼 제외):
+        SRC 와 TGT 를 행 키(SHIP_ID 또는 MATERIAL_UNIT_ID)로 조인해서
+        이 컬럼 값이 다른 행을 VERIFY_DIFF_DETAIL 에 한 줄씩 INSERT (DR값, DBaaS값, 양쪽 UPDATE_TIME)
+    한쪽에만 있는 행은 '#ROW_ONLY_SRC' / '#ROW_ONLY_TGT' 로 기록
+
+    방향(DIRECTION):  UPDATE_TIME 이 양쪽 다 있고 DR 이 크면 DR_NEWER, DBaaS 가 크면 TOBE_NEWER,
+                      없으면(SHIPMENT 는 UPDATE_TIME 이 없음) NA
+    행 단위 원인(CAUSE_CODE):
+        UNIT 에서 그 행의 다른 컬럼이 UPDATE_TIME 하나뿐       → UPDTIME_ONLY
+        방향이 DR_NEWER / TOBE_NEWER                           → 그 방향
+        그 외                                                  → UNKNOWN
+    SHIP 단위 원인:  행 원인이 한 가지면 그 값, 여러 가지면 MIXED, 컬럼 상세가 없으면 비움
+    SHIP_LOG 의 DETAIL_DONE='Y' 로 표시 + COMMIT
+```
+
+### 5-5. recheck: 시간이 지나 같아졌는지
+
+```
+do_recheck(테이블, 일자):
+    for SHIP in SHIP_LOG 에서 (STATUS=OPEN 이고 마지막 확인이 24시간 이전):
+        DR 에서 이 SHIP 의 지문 한 줄 → COMMIT → DBaaS 에서 같은 지문 한 줄
+        if 두 지문이 같다:  STATUS=RESOLVED, 원인=TIMING, 해소 시각 기록
+        else:               RECHECK_CNT + 1, 마지막 확인 시각만 갱신
+        중단 조건이면 종료
+```
+
+배치가 한창 데이터를 넣는 중에 비교하면 일시적으로 다르게 나올 수 있다. recheck 는 그런 "시점 차이"를 걸러낸다.
+
+## 6. 상태가 바뀌는 흐름
+
+### SHIP 한 줄(VERIFY_SHIP_LOG)의 일생
+
+```
+scan 이 발견                       detail 처리                         recheck (24시간 후)
+   │                                  │                                     │
+   ▼                                  ▼                                     ▼
+STATUS=OPEN, DETAIL_DONE=N  ───▶  DETAIL_DONE=Y, 원인 기록  ───▶  지문이 같아지면 RESOLVED(원인 TIMING)
+                                                                  여전히 다르면 OPEN 유지, RECHECK_CNT+1
+   ▲                                                                       │
+   └────────── 이후 scan 에서 같은 SHIP 이 또 다르면 OPEN 으로 되돌림 ◀───────┘
+```
+
+### 실행 한 단계(VERIFY_RUN_LOG)의 상태
+
+| STATUS | 의미 | 쉘 종료 코드 |
+|---|---|---|
+| RUNNING | 실행 중 (끝났는데 남아 있으면 쉘이 FAIL 로 정리) | - |
+| DONE | 정상, 차이 없음 | 0 |
+| DONE_DIFF | scan 정상 완료, 차이 SHIP 있음 | 3 |
+| DONE_ERR | 일부 일자 x 테이블 오류 | 1 |
+| STOPPED / STOPPED_TIME | 킬 스위치 / STOP_AT 로 중단 (RESUME=1 로 이어서) | 5 / 6 |
+| FAIL | 연속 오류 3회, 시간 초과 등 | 1 / 4 |
+
+## 7. 실제 예: 2026-11-16 하루 (우리가 돌린 결과)
+
+```
+scan   MAT_SHIPMENT       DR 1,271  DBaaS 1,271  → SHIP 지문 비교 → 12 SHIP 다름 (0.8초)
+       MAT_MATERIAL_UNIT  DR 48,049 DBaaS 48,049 → 36 SHIP 다름 (6.7초)
+       MAT_VALUE          DR 4,374,569 DBaaS 4,374,569 → 다른 SHIP 없음 (176.8초)  ← 시간의 대부분
+detail SHIPMENT 12 SHIP → VERIDATE(+VERIFY) 컬럼이 다름, 방향 NA → 원인 UNKNOWN
+       UNIT 36 SHIP    → UPDATE_TIME 만 다름 30 SHIP (UPDTIME_ONLY),
+                          SCOMMENT+UPDATE_TIME 다름 6 SHIP (DR_NEWER)
+recheck 방금 생긴 차이는 아직 24시간이 안 지났으므로 대상 없음
+```
+
+읽는 법: 건수는 양쪽이 같은데도 지문이 다르면 "값이 다른 SHIP" 이다(HASH_DIFF). 이 차이는 DR 에서 이관 후 수정된 값(DR_NEWER)이거나, 양쪽 판정 배치가 따로 돌아 생긴 시각 차이(VERIDATE)다.
+
+## 8. 자주 하는 질문
+
+| 질문 | 답 |
+|---|---|
+| 왜 해시로 비교하나? | 행을 DR 에서 가져오면 하루 수십~수백만 행이라 느리다. DR 안에서 계산한 SHIP 별 숫자만 가져오면 하루에 SHIP 수천 줄이다 |
+| 왜 청크로 나누나? | 컬럼을 이어 붙인 문자열이 4,000바이트를 넘으면 오류. 묶음마다 따로 지문을 만든다(최대 12묶음) |
+| `DIFF_CHUNKS=1,3` 은? | 컬럼 1번, 3번이 아니라 "1번 묶음, 3번 묶음 안의 컬럼이 다르다" 는 뜻. 컬럼명은 DIFF_DETAIL 에서 본다 |
+| 임시 테이블은 왜 있나? | detail 에서 차이 난 SHIP 의 DR 행과 DBaaS 행을 한곳에 놓고 SQL 로 비교하기 위해. 묶음(200개)마다 비우고 채운다. 결과는 DIFF_DETAIL 에 남는다 |
+| VALUE 는 왜 상세가 없나? | 하루 약 437만 행이라 행을 가져와 비교하기에 너무 크다. SHIP 단위 지문 비교까지만 한다 |
+| 왜 단계(scan/detail/recheck)가 나뉘었나? | scan 은 싸고 넓게, detail 은 비싸니 좁게. recheck 는 시간 지나 해소되었는지 확인 |
+| 중간에 멈췄다 이어서 하려면? | `RESUME=1` 로 같은 명령 재실행. scan 은 이미 OK/DIFF 인 일자 x 테이블을 건너뛰고, detail 은 DETAIL_DONE='N' 만, recheck 는 24시간 지난 OPEN 만 처리 |
+| 수정(보정)도 하나? | 아니다. 이 도구는 읽기 전용이다. 데이터 보정은 별도 설계가 필요하다 |
+
+## 9. 코드에서 찾아가기
+
+`verify_run.sql` 함수 위치 (줄 번호는 대략):
+
+| 함수 | 줄 | 내용 |
+|---|---|---|
+| `must_stop` | 107 | 킬 스위치/STOP_AT 확인 |
+| `hash_part` | 130 | 컬럼 하나의 해시식 (타입별) |
+| `init_tables`, `add_chunk` | 175~220 | 컬럼 맵으로 지문 SQL 조립 |
+| `upsert_ship` | 260 | SHIP_LOG 한 줄 넣기/갱신 |
+| `do_scan` | 312 | scan |
+| `detail_batch` | 391 | 200개 묶음의 컬럼 단위 비교 |
+| `do_detail` | 474 | detail 진행 (삭제건, VALUE, 묶음 분배) |
+| `do_recheck` | 546 | recheck |
+| `main` | 593 | 일자 x 테이블 루프, 오류/중단 처리 |
+
+읽는 순서 추천: 이 문서 4, 5장 → `main` → `do_scan` → `init_tables` → `detail_batch` → `do_recheck`.
