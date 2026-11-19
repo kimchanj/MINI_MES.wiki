@@ -51,7 +51,6 @@ LOG_DIR="$BASE_DIR/log"
 SQL_FILE="$SQL_DIR/verify_run.sql"
 LOCK_FILE="$BASE_DIR/.run_verify.lock"
 
-ORIGIN_ID=6000000                                   # TO-BE SEQ_SHIP_ID 시작값
 DELAY_SEC=3                                         # 일자x테이블 처리 사이 대기 초 (DR 부하 완화). 바꾸려면 여기 숫자만 수정, 0 이면 대기 없음
 TIMEOUT_SEC=86400                                   # 단계 하나(월 구간 하나)의 최대 실행 시간(초). 넘으면 강제 종료(코드 4)
 RESUME="${RESUME:-0}"
@@ -146,7 +145,7 @@ while [[ "$CUR" < "$TO_DATE" ]]; do
     log "[구간] $CUR ~ $NXT (미포함) / 단계 $MODE 시작"
     SEG_START=$(date +%s)
     timeout -k 30 "${TIMEOUT_SEC}s" sqlplus -L -s "$DB_CONN" @"$SQL_FILE" \
-        "$RUN_ID" "$MODE" "$CUR" "$NXT" "$DELAY_SEC" "$RESUME" "$STOP_DT" ALL "$ORIGIN_ID"
+        "$RUN_ID" "$MODE" "$CUR" "$NXT" "$DELAY_SEC" "$RESUME" "$STOP_DT"
     SQL_RC=$?
     SEG_SEC=$(( $(date +%s) - SEG_START ))
     log "[INFO] sqlplus RC=$SQL_RC / 소요 ${SEG_SEC}초"
