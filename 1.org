@@ -1,1 +1,3 @@
-0 18 * * * RESUME=1 STOP_AT=06:00 /home/dwmig/migration/shell/run_verify.sh 2026-01-01 2026-10-01 >> /home/dwmig/migration/log/cron_verify.out 2>&1
+crontab -l > ~/crontab.bak
+(crontab -l; echo '0 18 * * * RESUME=1 STOP_AT=06:00 /home/dwmig/migration/shell/run_verify.sh 2026-01-01 2026-10-01 >> /home/dwmig/migration/log/cron_verify.out 2>&1') | crontab -
+crontab -l
