@@ -1,29 +1,14 @@
-SET SERVEROUTPUT ON
-DECLARE
-  v_n NUMBER;
-  PROCEDURE t(p_title VARCHAR2, p_sql VARCHAR2) IS
-  BEGIN
-    EXECUTE IMMEDIATE p_sql INTO v_n;
-    DBMS_OUTPUT.PUT_LINE('[OK  ] ' || p_title || ' = ' || v_n);
-  EXCEPTION WHEN OTHERS THEN
-    DBMS_OUTPUT.PUT_LINE('[FAIL] ' || p_title || ' -> ' || SQLERRM);
-  END;
-BEGIN
-  DBMS_OUTPUT.PUT_LINE('USER=' || USER);
-  t('DB링크 접속(DUAL@YMS_DR)',            'SELECT COUNT(*) FROM DUAL@YMS_DR');
-  t('DR 딕셔너리 ALL_TAB_COLUMNS 전체',     'SELECT COUNT(*) FROM ALL_TAB_COLUMNS@YMS_DR');
-  t('DR MAT_SHIPMENT 컬럼(소유자 무관)',     'SELECT COUNT(*) FROM ALL_TAB_COLUMNS@YMS_DR WHERE TABLE_NAME = ''MAT_SHIPMENT''');
-  t('DR MAT_MATERIAL_UNIT 컬럼',            'SELECT COUNT(*) FROM ALL_TAB_COLUMNS@YMS_DR WHERE TABLE_NAME = ''MAT_MATERIAL_UNIT''');
-  t('DR MAT_VALUE 컬럼',                    'SELECT COUNT(*) FROM ALL_TAB_COLUMNS@YMS_DR WHERE TABLE_NAME = ''MAT_VALUE''');
-  t('DR MAT_SHIPMENT 소유자 수',             'SELECT COUNT(DISTINCT OWNER) FROM ALL_TAB_COLUMNS@YMS_DR WHERE TABLE_NAME = ''MAT_SHIPMENT''');
-  t('DR 직접조회 MAT_SHIPMENT@YMS_DR',       'SELECT COUNT(*) FROM MAT_SHIPMENT@YMS_DR WHERE 1 = 0');
-  t('DR 직접조회 MAT.MAT_VALUE@YMS_DR',      'SELECT COUNT(*) FROM MAT.MAT_VALUE@YMS_DR WHERE 1 = 0');
-  t('TO-BE MAT_SHIPMENT 컬럼',              'SELECT COUNT(*) FROM ALL_TAB_COLUMNS WHERE OWNER = ''MATL_RPT'' AND TABLE_NAME = ''MAT_SHIPMENT''');
-  t('TO-BE MAT_MATERIAL_UNIT 컬럼',         'SELECT COUNT(*) FROM ALL_TAB_COLUMNS WHERE OWNER = ''MATL_RPT'' AND TABLE_NAME = ''MAT_MATERIAL_UNIT''');
-  t('TO-BE MAT_VALUE 컬럼',                 'SELECT COUNT(*) FROM ALL_TAB_COLUMNS WHERE OWNER = ''MATL_RPT'' AND TABLE_NAME = ''MAT_VALUE''');
-  t('COL_MAP 행 수',                        'SELECT COUNT(*) FROM MATL_RPT.VERIFY_COL_MAP');
-  FOR r IN (SELECT OWNER, DB_LINK FROM ALL_DB_LINKS WHERE DB_LINK LIKE 'YMS_DR%') LOOP
-    DBMS_OUTPUT.PUT_LINE('DBLINK 소유자=' || r.OWNER || ' 이름=' || r.DB_LINK);
-  END LOOP;
-END;
-/
+USER=MATL_RPT
+[FAIL] DB링크 접속(DUAL@YMS_DR) -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR 딕셔너리 ALL_TAB_COLUMNS 전체 -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR MAT_SHIPMENT 컬럼(소유자 무관) -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR MAT_MATERIAL_UNIT 컬럼 -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR MAT_VALUE 컬럼 -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR MAT_SHIPMENT 소유자 수 -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR 직접조회 MAT_SHIPMENT@YMS_DR -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[FAIL] DR 직접조회 MAT.MAT_VALUE@YMS_DR -> ORA-02019: 원격 데이터베이스 접속을 위한 접속 기술자를 찾을 수 없습니다.
+[OK  ] TO-BE MAT_SHIPMENT 컬럼 = 25
+[OK  ] TO-BE MAT_MATERIAL_UNIT 컬럼 = 81
+[OK  ] TO-BE MAT_VALUE 컬럼 = 16
+[OK  ] COL_MAP 행 수 = 0
+
