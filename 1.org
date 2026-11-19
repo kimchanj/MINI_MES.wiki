@@ -16,7 +16,7 @@
 --   &5 DELAY_SEC  일자x테이블 처리 사이 대기 초 (DR 부하 완화)
 --   &6 RESUME     1 이면 이미 결과(OK/DIFF)가 있는 일자x테이블은 건너뜀 (scan 전용)
 --   &7 STOP_DT    NONE 또는 YYYY-MM-DD_HH24:MI. 이 시각이 지나면 현재 처리를 마치고 중단(STOPPED_TIME)
---   (3개 테이블 SHIPMENT, UNIT, VALUE 는 항상 모두 비교. SHIP_ID 6,000,000 이상은 TO-BE 직접 업로드라 양쪽 모두 비교에서 제외 = gc_origin)
+--   (3개 테이블 SHIPMENT, UNIT, VALUE 는 항상 모두 비교. SHIP_ID 값으로 범위를 나누지 않음: DBaaS 에만 있는 SHIP 은 모두 ONLY_TGT 로 기록)
 --
 -- 처리 규칙
 --   * 일자 오름차순, 일자마다 SHIPMENT -> UNIT -> VALUE 순서. 한 번에 한 일자x한 테이블만 DR 에 조회
@@ -46,7 +46,6 @@ DECLARE
   g_delay    NUMBER        := &5;
   g_resume   NUMBER        := &6;
   g_stop_dt  DATE          := CASE WHEN '&7' = 'NONE' THEN NULL ELSE TO_DATE('&7', 'YYYY-MM-DD"_"HH24:MI') END;
-  gc_origin  CONSTANT NUMBER := 6000000;   -- TO-BE SEQ_SHIP_ID 시작값. 이 이상 SHIP 은 비교 제외 (AS-IS 데이터만 대사)
 
   TYPE t_vc  IS TABLE OF VARCHAR2(32767) INDEX BY PLS_INTEGER;
   TYPE t_num IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
@@ -335,7 +334,6 @@ DECLARE
              'SELECT ''SRC'', :1, :2, :3, SHIP_ID, COUNT(*), ' || g_agg(p_i) ||
              ' FROM ' || g_src(p_i) ||
              ' WHERE SHIP_DATE >= ' || lit_d(p_day) || ' AND SHIP_DATE < ' || lit_d(p_day + 1) ||
-             ' AND SHIP_ID < ' || gc_origin ||
              ' GROUP BY SHIP_ID';
     EXECUTE IMMEDIATE v_sql USING g_run_id, p_day, v_tn;
     COMMIT;   -- 원격 읽기 종료
@@ -345,7 +343,6 @@ DECLARE
              'SELECT ''TGT'', :1, :2, :3, SHIP_ID, COUNT(*), ' || g_agg(p_i) ||
              ' FROM MATL_RPT.' || v_tn ||
              ' WHERE SHIP_DATE >= ' || lit_d(p_day) || ' AND SHIP_DATE < ' || lit_d(p_day + 1) ||
-             ' AND SHIP_ID < ' || gc_origin ||
              ' GROUP BY SHIP_ID';
     EXECUTE IMMEDIATE v_sql USING g_run_id, p_day, v_tn;
 
