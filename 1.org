@@ -5,13 +5,80 @@ SELECT RUN_ID, MODE_NM, FROM_DT, TO_DT, STATUS, DAYS_DONE, ERR_CNT, MESSAGE, STA
  WHERE START_TIME >= SYSDATE - 1
  ORDER BY START_TIME DESC;
 
+RUN_ID	MODE_NM	FROM_DT	TO_DT	STATUS	DAYS_DONE	ERR_CNT	MESSAGE	START_TIME	RUNNING_MIN
+VERIFY_20261119_125526	recheck	2026-11-16 00:00:00.000	2026-11-17 00:00:00.000	DONE	0	0	days_done=0 skip=0 diff_ships=0 err=0	2026-11-19 12:58:47.000	0.9
+VERIFY_20261119_125526	detail	2026-11-16 00:00:00.000	2026-11-17 00:00:00.000	DONE	2	0	days_done=2 skip=0 diff_ships=0 err=0	2026-11-19 12:58:40.000	1
+VERIFY_20261119_125526	scan	2026-11-16 00:00:00.000	2026-11-17 00:00:00.000	DONE_DIFF	3	0	days_done=3 skip=0 diff_ships=48 err=0	2026-11-19 12:55:26.000	4.2
+VERIFY_20261119_125108	scan	2026-11-16 00:00:00.000	2026-11-17 00:00:00.000	FAIL	0	3	연속 오류 3회로 중단 / 마지막: 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function	2026-11-19 12:51:08.000	8.5
+
 -- 2) 이번 실행에서 끝난 일자 x 테이블 (끝날 때마다 한 줄씩 쌓임. ELAPSED_SEC = 걸린 초)
 SELECT RUN_ID, VERIFY_DT, TABLE_NM, RESULT, SRC_CNT, TGT_CNT, DIFF_SHIPS, ROUND(ELAPSED_SEC) AS ELAPSED_SEC, REG_DTM
   FROM MATL_RPT.VERIFY_CNT_LOG
  WHERE REG_DTM >= SYSDATE - 1
  ORDER BY REG_DTM DESC;
 
+RUN_ID	VERIFY_DT	TABLE_NM	RESULT	SRC_CNT	TGT_CNT	DIFF_SHIPS	ELAPSED_SEC	REG_DTM
+VERIFY_20261119_125526	2026-11-16 00:00:00.000	MAT_VALUE	OK	4,374,569	4,374,569	0	177	2026-11-19 12:58:37.000
+VERIFY_20261119_125526	2026-11-16 00:00:00.000	MAT_MATERIAL_UNIT	DIFF	48,049	48,049	36	7	2026-11-19 12:55:37.000
+VERIFY_20261119_125526	2026-11-16 00:00:00.000	MAT_SHIPMENT	DIFF	1,271	1,271	12	1	2026-11-19 12:55:27.000
+VERIFY_20261119_125108	2026-11-16 00:00:00.000	MAT_VALUE	ERROR	[NULL]	[NULL]	[NULL]	[NULL]	2026-11-19 12:51:24.000
+VERIFY_20261119_125108	2026-11-16 00:00:00.000	MAT_MATERIAL_UNIT	ERROR	[NULL]	[NULL]	[NULL]	[NULL]	2026-11-19 12:51:14.000
+VERIFY_20261119_125108	2026-11-16 00:00:00.000	MAT_SHIPMENT	ERROR	[NULL]	[NULL]	[NULL]	[NULL]	2026-11-19 12:51:11.000
+
 -- 3) 세션이 살아 있고 지금 무슨 일을 하는지 (조회 권한이 없으면 오류가 나도 무시)
 SELECT SID, SERIAL#, STATUS, EVENT, SECONDS_IN_WAIT, LAST_CALL_ET, SQL_ID
   FROM V$SESSION
  WHERE USERNAME = 'IF_MATWP' AND TYPE = 'USER' AND PROGRAM LIKE 'sqlplus%';
+
+
+
+dwmig@dprmatld01[/home/dwmig/migration/shell]./run_verify.sh 2026-11-16 2026-11-17
+============================================================
+[2026-11-19 12:55:26] 정합성 대사 시작 / RUN_ID=VERIFY_20261119_125526 / 단계=scan,detail,recheck / 기간 2026-11-16 ~ 2026-11-17(미포함) / DELAY=3s / 테이블=SHIPMENT,UNIT,VALUE 전체 / RESUME=0 / STOP_AT=없음
+============================================================
+[2026-11-19 12:55:26] [구간] 2026-11-16 ~ 2026-11-17 (미포함) / 단계 scan 시작
+ERROR:
+ORA-28011: the password has expired; change your password now
+
+
+[START] VERIFY_20261119_125526 mode=scan 2026-11-16 ~ 2026-11-17 (미포함) delay=3 resume=0 stop_dt=NONE
+[SCAN] 2026-11-16 MAT_SHIPMENT       src=1271 tgt=1271 diff_ships=12 .8s
+[SCAN] 2026-11-16 MAT_MATERIAL_UNIT  src=48049 tgt=48049 diff_ships=36 6.7s
+[SCAN] 2026-11-16 MAT_VALUE          src=4374569 tgt=4374569 diff_ships=0 176.8s
+[END] DONE_DIFF days_done=3 skip=0 diff_ships=48 err=0
+
+[2026-11-19 12:58:40] [WARN] 계정 비밀번호 만료 경고 감지(치명적 아님, 무시하고 계속 진행): ORA-28011: the password has expired; change your password now
+[2026-11-19 12:58:40] [INFO] sqlplus RC=0 / 소요 194초
+------------------------------------------------------------
+구간 2026-11-16 ~ 2026-11-17  테이블별 요약 (이번 실행 RUN_ID 기준)
+MAT_MATERIAL_UNIT  days=1 ok=0 diff=1 err=0 diff_ships=36 elapsed_sum=7s avg=6.7s/day
+MAT_SHIPMENT       days=1 ok=0 diff=1 err=0 diff_ships=12 elapsed_sum=1s avg=.8s/day
+MAT_VALUE          days=1 ok=1 diff=0 err=0 diff_ships=0 elapsed_sum=177s avg=176.7s/day
+------------------------------------------------------------
+[2026-11-19 12:58:40] [RESULT] 2026-11-16 ~ 2026-11-17 / scan : DONE_DIFF / days_done=3 skip=0 diff_ships=48 err=0
+[2026-11-19 12:58:40] [구간] 2026-11-16 ~ 2026-11-17 (미포함) / 단계 detail 시작
+ERROR:
+ORA-28011: the password has expired; change your password now
+
+
+[START] VERIFY_20261119_125526 mode=detail 2026-11-16 ~ 2026-11-17 (미포함) delay=3 resume=0 stop_dt=NONE
+[DETAIL] 2026-11-16 MAT_SHIPMENT       ships=12 .3s
+[DETAIL] 2026-11-16 MAT_MATERIAL_UNIT  ships=36 .5s
+[END] DONE days_done=2 skip=0 diff_ships=0 err=0
+
+[2026-11-19 12:58:47] [WARN] 계정 비밀번호 만료 경고 감지(치명적 아님, 무시하고 계속 진행): ORA-28011: the password has expired; change your password now
+[2026-11-19 12:58:47] [INFO] sqlplus RC=0 / 소요 7초
+[2026-11-19 12:58:47] [RESULT] 2026-11-16 ~ 2026-11-17 / detail : DONE / days_done=2 skip=0 diff_ships=0 err=0
+[2026-11-19 12:58:47] [구간] 2026-11-16 ~ 2026-11-17 (미포함) / 단계 recheck 시작
+ERROR:
+ORA-28011: the password has expired; change your password now
+
+
+[START] VERIFY_20261119_125526 mode=recheck 2026-11-16 ~ 2026-11-17 (미포함) delay=3 resume=0 stop_dt=NONE
+[END] DONE days_done=0 skip=0 diff_ships=0 err=0
+
+[2026-11-19 12:58:47] [WARN] 계정 비밀번호 만료 경고 감지(치명적 아님, 무시하고 계속 진행): ORA-28011: the password has expired; change your password now
+[2026-11-19 12:58:47] [INFO] sqlplus RC=0 / 소요 0초
+[2026-11-19 12:58:47] [RESULT] 2026-11-16 ~ 2026-11-17 / recheck : DONE / days_done=0 skip=0 diff_ships=0 err=0
+============================================================
+dwmig@dprmatld01[/home/dwmig/migration/shell][2026-11-19 12:58:47] 정합성 대사 종료 / DONE_DIFF - 차이 있음. VERIFY_SHIP_LOG / V_VERIFY_SHIP_OPEN / VERIFY_DIFF_DETAIL 확인
