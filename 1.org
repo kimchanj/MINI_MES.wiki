@@ -1,10 +1,1 @@
-
--- 0) 진행률 파악
-SELECT COUNT(*) AS 끝난단위, 147 AS 전체단위, ROUND(COUNT(*) / 147 * 100, 1) AS 진행률_pct,
-       ROUND(SUM(ELAPSED_SEC) / 60, 1) AS 작업분,
-       ROUND((147 - COUNT(*)) * (AVG(ELAPSED_SEC) + 3) / 60, 0) AS 남은분_대략
-  FROM MATL_RPT.VERIFY_CNT_LOG
- WHERE RUN_ID = 'VERIFY_20261119_133059' AND RESULT IN ('OK', 'DIFF');
- 
-끝난단위	전체단위	진행률_PCT	작업분	남은분_대략
-98	147	66.7	112.8	59
+0 18 * * * RESUME=1 STOP_AT=06:00 /home/dwmig/migration/shell/run_verify.sh 2026-01-01 2026-10-01 >> /home/dwmig/migration/log/cron_verify.out 2>&1
