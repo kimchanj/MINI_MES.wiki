@@ -1,62 +1,166 @@
 -- ============================================================
--- 파일명 : verify_install_work.sql   [설치 3/3]  ※ 접속 계정: MATL_RPT
--- 용도   : 컬럼 맵의 비교 컬럼만 복제한 상세 비교용 임시 테이블 4개 생성 + IF_MATWP 권한 부여
--- 선행   : verify_install_colmap.sql (IF_MATWP) 실행 완료 (VERIFY_COL_MAP 이 채워져 있어야 함)
--- 실행   : MATL_RPT 로 접속해 F5. 이미 있으면 건너뜀. 컬럼 구성이 바뀌면 4개를 DROP 후 2번, 3번을 다시 실행.
+-- 파일명 : verify_install_colmap.sql   [설치 2/3]  ※ 접속 계정: IF_MATWP  (MATL_RPT 아님)
+-- 용도   : TO-BE(MATL_RPT) 와 DR(YMS_DR) 의 컬럼 교집합으로 MATL_RPT.VERIFY_COL_MAP 을 채운다.
+-- 왜 IF_MATWP 인가 : DB 링크 YMS_DR 이 IF_MATWP 소유다. MATL_RPT 로 실행하면 ORA-02019 가 난다.
+-- 선행   : verify_install_tables.sql (MATL_RPT) 실행 완료 (VERIFY_COL_MAP 생성 + IF_MATWP 에 DML/SELECT 권한 부여)
+-- 실행   : IF_MATWP 로 접속해 F5. 여러 번 실행해도 안전 (컬럼 맵은 매번 다시 만든다).
+-- 확인   : 마지막 조회 결과를 눈으로 확인할 것
+--            (a) 각 테이블의 비교 컬럼 수/청크 수  (b) "DR 에만 있음 / TO-BE 에만 있음 / 타입 다름" 컬럼 목록(출력창)
+-- 주의   : DR 쪽 소유자는 기본 MAT, 없으면 자동 탐색. 실패하면 gc_dr_owner 를 실제 값으로 고쳐서 다시 실행.
 -- ============================================================
 SET SERVEROUTPUT ON SIZE UNLIMITED
 SET FEEDBACK OFF
 SET DEFINE OFF
 
 -- ------------------------------------------------------------
--- 상세 비교용 임시 테이블 (컬럼 맵의 비교 컬럼만 복제). 이미 있으면 건너뜀.
--- 컬럼 구성이 바뀌면(컬럼 맵이 달라지면) 아래 4개를 DROP 후 이 파일을 다시 실행.
+-- 컬럼 맵 생성: TO-BE(MATL_RPT) 와 DR(YMS_DR) 의 컬럼 교집합. TO-BE 전용 컬럼은 자연히 빠진다.
+--   청크: 연결 문자열이 4000 바이트를 넘지 않도록 추정 길이 합 3500 이하로 묶음 (JUDGE_HISTORY 등 긴 컬럼 때문)
+--   COMPARE_YN='N' : 양쪽 데이터 타입이 다르거나 비교할 수 없는 타입(BLOB, RAW, LONG 등)
 -- ------------------------------------------------------------
 DECLARE
-  PROCEDURE mk(p_name VARCHAR2, p_table VARCHAR2) IS
-    v_cols VARCHAR2(32767);
+  gc_chunk_limit CONSTANT NUMBER := 3500;
+  gc_dr_owner    CONSTANT VARCHAR2(30) := 'MAT';   -- DR 쪽 테이블 소유자 기본값 (없으면 자동 탐색)
+
+  TYPE t_vc IS TABLE OF VARCHAR2(30) INDEX BY PLS_INTEGER;
+  TYPE t_nm IS TABLE OF VARCHAR2(128) INDEX BY PLS_INTEGER;
+  TYPE t_ty IS TABLE OF VARCHAR2(106) INDEX BY PLS_INTEGER;
+  TYPE t_dr IS TABLE OF VARCHAR2(106) INDEX BY VARCHAR2(128);
+  v_dnames t_nm;
+  v_dtypes t_ty;
+  v_dr     t_dr;
+  v_tabs t_vc;
+  v_owner VARCHAR2(30);
+  v_n     NUMBER;
+  v_chunk NUMBER;
+  v_acc   NUMBER;
+  v_est   NUMBER;
+  v_cls   VARCHAR2(1);
+  v_cmp   VARCHAR2(1);
+  v_note  VARCHAR2(200);
+  v_nchunk_total NUMBER;
+
+  FUNCTION cls(p_type VARCHAR2) RETURN VARCHAR2 IS
   BEGIN
-    FOR c IN (SELECT COLUMN_NAME FROM MATL_RPT.VERIFY_COL_MAP
-               WHERE TABLE_NM = p_table AND COMPARE_YN = 'Y' ORDER BY ORD) LOOP
-      v_cols := v_cols || CASE WHEN v_cols IS NOT NULL THEN ', ' END || '"' || c.COLUMN_NAME || '"';
+    RETURN CASE
+             WHEN p_type IN ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR') THEN 'V'
+             WHEN p_type IN ('NUMBER', 'FLOAT') THEN 'N'
+             WHEN p_type = 'DATE' THEN 'D'
+             WHEN p_type LIKE 'TIMESTAMP%' THEN 'T'
+             WHEN p_type IN ('CLOB', 'NCLOB') THEN 'L'
+             ELSE 'X'
+           END;
+  END cls;
+
+  FUNCTION est_len(p_cls VARCHAR2, p_len NUMBER) RETURN NUMBER IS
+  BEGIN
+    RETURN CASE p_cls WHEN 'V' THEN p_len + 1 WHEN 'N' THEN 45 WHEN 'D' THEN 15 WHEN 'T' THEN 28 WHEN 'L' THEN 3100 ELSE 0 END;
+  END est_len;
+BEGIN
+  v_tabs(1) := 'MAT_SHIPMENT'; v_tabs(2) := 'MAT_MATERIAL_UNIT'; v_tabs(3) := 'MAT_VALUE';
+  DELETE FROM MATL_RPT.VERIFY_COL_MAP;
+  COMMIT;
+
+  FOR i IN 1 .. 3 LOOP
+    -- [DR 소유자] 기본 MAT, 없으면 그 테이블을 가진 소유자가 정확히 1명일 때 그 소유자
+    EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ALL_TAB_COLUMNS@YMS_DR WHERE OWNER = :1 AND TABLE_NAME = :2'
+      INTO v_n USING gc_dr_owner, v_tabs(i);
+    IF v_n > 0 THEN
+      v_owner := gc_dr_owner;
+    ELSE
+      EXECUTE IMMEDIATE 'SELECT MIN(OWNER), COUNT(DISTINCT OWNER) FROM ALL_TAB_COLUMNS@YMS_DR WHERE TABLE_NAME = :1'
+        INTO v_owner, v_n USING v_tabs(i);
+      IF v_n <> 1 THEN
+        RAISE_APPLICATION_ERROR(-20001, 'DR 에서 ' || v_tabs(i) || ' 의 소유자를 정하지 못함(후보 ' || v_n || '명). gc_dr_owner 를 고쳐서 다시 실행');
+      END IF;
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('[DR 소유자] ' || v_tabs(i) || ' = ' || v_owner);
+
+    -- DR 컬럼 목록은 테이블당 한 번만 가져온다 (ALL_TAB_COLUMNS@링크 는 느려서 컬럼마다 부르면 수 분 걸림)
+    v_dr.DELETE;
+    EXECUTE IMMEDIATE 'SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLUMNS@YMS_DR WHERE OWNER = :1 AND TABLE_NAME = :2 ORDER BY COLUMN_ID'
+      BULK COLLECT INTO v_dnames, v_dtypes USING v_owner, v_tabs(i);
+    FOR k IN 1 .. v_dnames.COUNT LOOP
+      v_dr(v_dnames(k)) := v_dtypes(k);
     END LOOP;
-    BEGIN
-      EXECUTE IMMEDIATE 'CREATE TABLE MATL_RPT.' || p_name || ' AS SELECT ' || v_cols || ' FROM MATL_RPT.' || p_table || ' WHERE 1 = 0';
-      DBMS_OUTPUT.PUT_LINE('[CREATE] ' || p_name);
-    EXCEPTION
-      WHEN OTHERS THEN
-        IF SQLCODE = -955 THEN DBMS_OUTPUT.PUT_LINE('[SKIP  ] ' || p_name || ' 이미 있음');
-        ELSE RAISE; END IF;
-    END;
-  END mk;
-BEGIN
-  mk('VERIFY_SHP_SRC',  'MAT_SHIPMENT');
-  mk('VERIFY_SHP_TGT',  'MAT_SHIPMENT');
-  mk('VERIFY_UNIT_SRC', 'MAT_MATERIAL_UNIT');
-  mk('VERIFY_UNIT_TGT', 'MAT_MATERIAL_UNIT');
+    DBMS_OUTPUT.PUT_LINE('[DR 컬럼수] ' || v_tabs(i) || ' = ' || v_dnames.COUNT);
+
+    v_chunk := 1; v_acc := 0;
+    FOR c IN (SELECT a.COLUMN_ID, a.COLUMN_NAME, a.DATA_TYPE, a.DATA_LENGTH
+                FROM ALL_TAB_COLUMNS a
+               WHERE a.OWNER = 'MATL_RPT' AND a.TABLE_NAME = v_tabs(i)
+               ORDER BY a.COLUMN_ID) LOOP
+      DECLARE
+        v_rt  VARCHAR2(30);
+      BEGIN
+        IF v_dr.EXISTS(c.COLUMN_NAME) THEN v_rt := v_dr(c.COLUMN_NAME); ELSE v_rt := NULL; END IF;
+
+        IF v_rt IS NULL THEN
+          DBMS_OUTPUT.PUT_LINE('[TO-BE 전용] ' || v_tabs(i) || '.' || c.COLUMN_NAME || ' (비교 제외)');
+        ELSE
+          v_cls := cls(c.DATA_TYPE);
+          IF cls(v_rt) <> v_cls OR v_cls = 'X' THEN
+            v_cmp := 'N'; v_note := 'TO-BE ' || c.DATA_TYPE || ' / DR ' || v_rt;
+            DBMS_OUTPUT.PUT_LINE('[비교 불가  ] ' || v_tabs(i) || '.' || c.COLUMN_NAME || ' ' || v_note);
+            INSERT INTO MATL_RPT.VERIFY_COL_MAP (TABLE_NM, COLUMN_NAME, ORD, DATA_TYPE, DATA_LENGTH, EST_LEN, CHUNK_NO, COMPARE_YN, NOTE)
+            VALUES (v_tabs(i), c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE, c.DATA_LENGTH, 0, NULL, 'N', v_note);
+          ELSE
+            v_est := est_len(v_cls, c.DATA_LENGTH);
+            IF v_acc > 0 AND v_acc + v_est > gc_chunk_limit THEN
+              v_chunk := v_chunk + 1; v_acc := 0;
+            END IF;
+            v_acc := v_acc + v_est;
+            v_note := CASE WHEN v_cls = 'L' THEN 'LOB: 지문은 길이 + 앞 1000자만 사용, 상세는 DBMS_LOB.COMPARE' END;
+            INSERT INTO MATL_RPT.VERIFY_COL_MAP (TABLE_NM, COLUMN_NAME, ORD, DATA_TYPE, DATA_LENGTH, EST_LEN, CHUNK_NO, COMPARE_YN, NOTE)
+            VALUES (v_tabs(i), c.COLUMN_NAME, c.COLUMN_ID, c.DATA_TYPE, c.DATA_LENGTH, v_est, v_chunk, 'Y', v_note);
+          END IF;
+        END IF;
+      END;
+    END LOOP;
+
+    -- DR 에만 있는 컬럼 (참고용 출력)
+    FOR k IN 1 .. v_dnames.COUNT LOOP
+      SELECT COUNT(*) INTO v_n FROM MATL_RPT.VERIFY_COL_MAP WHERE TABLE_NM = v_tabs(i) AND COLUMN_NAME = v_dnames(k);
+      IF v_n = 0 THEN
+        DBMS_OUTPUT.PUT_LINE('[DR 에만 있음] ' || v_tabs(i) || '.' || v_dnames(k) || ' (비교 제외, TO-BE 에 컬럼이 없음)');
+      END IF;
+    END LOOP;
+  END LOOP;
+  COMMIT;
+
+  -- 필수 컬럼 확인 (SHIP_ID, SHIP_DATE 는 모든 테이블, PK 는 SHIPMENT/UNIT)
+  FOR i IN 1 .. 3 LOOP
+    SELECT COUNT(*) INTO v_n FROM MATL_RPT.VERIFY_COL_MAP
+     WHERE TABLE_NM = v_tabs(i) AND COMPARE_YN = 'Y' AND COLUMN_NAME IN ('SHIP_ID', 'SHIP_DATE');
+    IF v_n <> 2 THEN
+      RAISE_APPLICATION_ERROR(-20002, v_tabs(i) || ' 에 SHIP_ID/SHIP_DATE 비교 컬럼이 없음 - 컬럼 맵 확인');
+    END IF;
+    SELECT MAX(CHUNK_NO) INTO v_nchunk_total FROM MATL_RPT.VERIFY_COL_MAP WHERE TABLE_NM = v_tabs(i);
+    IF v_nchunk_total > 12 THEN
+      RAISE_APPLICATION_ERROR(-20003, v_tabs(i) || ' 청크 수 ' || v_nchunk_total || ' > 12 (VERIFY_SHIP_STG 는 G1~G12). 청크 한도를 키우거나 테이블 확장 필요');
+    END IF;
+  END LOOP;
+  SELECT COUNT(*) INTO v_n FROM MATL_RPT.VERIFY_COL_MAP WHERE TABLE_NM = 'MAT_SHIPMENT' AND COLUMN_NAME = 'SHIP_ID' AND COMPARE_YN = 'Y';
+  SELECT COUNT(*) INTO v_nchunk_total FROM MATL_RPT.VERIFY_COL_MAP WHERE TABLE_NM = 'MAT_MATERIAL_UNIT' AND COLUMN_NAME IN ('MATERIAL_UNIT_ID', 'UPDATE_TIME') AND COMPARE_YN = 'Y';
+  IF v_n <> 1 OR v_nchunk_total <> 2 THEN
+    RAISE_APPLICATION_ERROR(-20004, 'SHIPMENT.SHIP_ID 또는 UNIT.MATERIAL_UNIT_ID/UPDATE_TIME 이 컬럼 맵에 없음');
+  END IF;
+  DBMS_OUTPUT.PUT_LINE('[COL_MAP] 생성 완료');
 END;
 /
 
-DECLARE
-  PROCEDURE gr(p_sql VARCHAR2) IS
-  BEGIN
-    EXECUTE IMMEDIATE p_sql;
-    DBMS_OUTPUT.PUT_LINE('[GRANT ] ' || p_sql);
-  EXCEPTION
-    WHEN OTHERS THEN
-      DBMS_OUTPUT.PUT_LINE('[WARN  ] ' || p_sql || ' -> ' || SQLERRM);
-  END;
-BEGIN
-  gr('GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_SHP_SRC TO IF_MATWP');
-  gr('GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_SHP_TGT TO IF_MATWP');
-  gr('GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_UNIT_SRC TO IF_MATWP');
-  gr('GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_UNIT_TGT TO IF_MATWP');
-END;
-/
+-- ------------------------------------------------------------
+-- 확인 1: 컬럼 맵 요약 (비교 컬럼 수, 청크 수)
+-- ------------------------------------------------------------
+SELECT TABLE_NM,
+       SUM(CASE WHEN COMPARE_YN = 'Y' THEN 1 ELSE 0 END) AS COMPARE_COLS,
+       SUM(CASE WHEN COMPARE_YN = 'N' THEN 1 ELSE 0 END) AS SKIP_COLS,
+       MAX(CHUNK_NO) AS CHUNKS
+  FROM MATL_RPT.VERIFY_COL_MAP
+ GROUP BY TABLE_NM
+ ORDER BY TABLE_NM;
 
--- 확인: 컬럼 맵 비교 컬럼 수와 임시 테이블 컬럼 수가 같아야 함
-SELECT m.TABLE_NM, m.CMP_COLS,
-       CASE m.TABLE_NM WHEN 'MAT_SHIPMENT' THEN (SELECT COUNT(*) FROM ALL_TAB_COLUMNS WHERE OWNER='MATL_RPT' AND TABLE_NAME='VERIFY_SHP_SRC')
-                       WHEN 'MAT_MATERIAL_UNIT' THEN (SELECT COUNT(*) FROM ALL_TAB_COLUMNS WHERE OWNER='MATL_RPT' AND TABLE_NAME='VERIFY_UNIT_SRC') END AS WORK_TABLE_COLS
-  FROM (SELECT TABLE_NM, COUNT(*) CMP_COLS FROM MATL_RPT.VERIFY_COL_MAP WHERE COMPARE_YN='Y' GROUP BY TABLE_NM) m
- WHERE m.TABLE_NM IN ('MAT_SHIPMENT','MAT_MATERIAL_UNIT');
+-- 확인 2: 비교에서 빠진 컬럼 (타입이 다르거나 LOB 이외의 비교 불가 타입)
+SELECT TABLE_NM, COLUMN_NAME, DATA_TYPE, NOTE
+  FROM MATL_RPT.VERIFY_COL_MAP
+ WHERE COMPARE_YN = 'N'
+ ORDER BY TABLE_NM, ORD;
