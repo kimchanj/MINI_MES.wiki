@@ -1,29 +1,28 @@
-[DR 소유자] MAT_SHIPMENT = MAT
-[DR 컬럼수] MAT_SHIPMENT = 23
-[TO-BE 전용] MAT_SHIPMENT.MWP_CODE (비교 제외)
-[TO-BE 전용] MAT_SHIPMENT.MATL_CODE (비교 제외)
-[DR 소유자] MAT_MATERIAL_UNIT = MAT
-[DR 컬럼수] MAT_MATERIAL_UNIT = 78
-[TO-BE 전용] MAT_MATERIAL_UNIT.VENDOR_COMMENT (비교 제외)
-[TO-BE 전용] MAT_MATERIAL_UNIT.BATCH_CHECK (비교 제외)
-[TO-BE 전용] MAT_MATERIAL_UNIT.BATCH_SHIP_ID (비교 제외)
-[DR 소유자] MAT_VALUE = MAT
-[DR 컬럼수] MAT_VALUE = 15
-[TO-BE 전용] MAT_VALUE.PARAM_CODE (비교 제외)
-[COL_MAP] 생성 완료
-
->>Query Run In:질의 결과
->>Query Run In:질의 결과 1
+dwmig@dprmatld01[/home/dwmig/migration/shell]./run_verify.sh 2026-11-16 2026-11-17
+============================================================
+[2026-11-19 12:51:08] 정합성 대사 시작 / RUN_ID=VERIFY_20261119_125108 / 단계=scan,detail,recheck / 기간 2026-11-16 ~ 2026-11-17(미포함) / DELAY=3s / 테이블=SHIPMENT,UNIT,VALUE 전체 / RESUME=0 / STOP_AT=없음
+============================================================
+[2026-11-19 12:51:08] [구간] 2026-11-16 ~ 2026-11-17 (미포함) / 단계 scan 시작
+ERROR:
+ORA-28011: the password has expired; change your password now
 
 
-[CREATE] VERIFY_SHP_SRC
-[CREATE] VERIFY_SHP_TGT
-[CREATE] VERIFY_UNIT_SRC
-[CREATE] VERIFY_UNIT_TGT
+[START] VERIFY_20261119_125108 mode=scan 2026-11-16 ~ 2026-11-17 (미포함) delay=3 resume=0 stop_dt=NONE
+[ERROR] 2026-11-16 MAT_SHIPMENT ORA-12702: invalid NLS parameter string used in SQL function
+[ERROR] 2026-11-16 MAT_MATERIAL_UNIT ORA-12702: invalid NLS parameter string used in SQL function
+[ERROR] 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function
+[END] FAIL 연속 오류 3회로 중단 / 마지막: 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function
 
-[GRANT ] GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_SHP_SRC TO IF_MATWP
-[GRANT ] GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_SHP_TGT TO IF_MATWP
-[GRANT ] GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_UNIT_SRC TO IF_MATWP
-[GRANT ] GRANT SELECT, INSERT, UPDATE, DELETE ON MATL_RPT.VERIFY_UNIT_TGT TO IF_MATWP
+[2026-11-19 12:51:24] [WARN] 계정 비밀번호 만료 경고 감지(치명적 아님, 무시하고 계속 진행): ORA-28011: the password has expired; change your password now
+[2026-11-19 12:51:24] [INFO] sqlplus RC=0 / 소요 16초
+------------------------------------------------------------
+구간 2026-11-16 ~ 2026-11-17  테이블별 요약 (이번 실행 RUN_ID 기준)
+MAT_MATERIAL_UNIT  days=1 ok=0 diff=0 err=1 diff_ships=0 elapsed_sum=0s avg=0s/day
+MAT_SHIPMENT       days=1 ok=0 diff=0 err=1 diff_ships=0 elapsed_sum=0s avg=0s/day
+MAT_VALUE          days=1 ok=0 diff=0 err=1 diff_ships=0 elapsed_sum=0s avg=0s/day
+------------------------------------------------------------
+[2026-11-19 12:51:25] [RESULT] 2026-11-16 ~ 2026-11-17 / scan : FAIL / 연속 오류 3회로 중단 / 마지막: 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function
+[2026-11-19 12:51:25] [INFO] sqlplus 출력에서 감지된 오류: [ERROR] 2026-11-16 MAT_MATERIAL_UNIT ORA-12702: invalid NLS parameter string used in SQL function [ERROR] 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function [END] FAIL 연속 오류 3회로 중단 / 마지막: 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function
+[2026-11-19 12:51:25] 정합성 대사 종료 / FAIL - 이 로그와 VERIFY_RUN_LOG.MESSAGE, VERIFY_CNT_LOG(RESULT='ERROR') 확인 (마지막: 연속 오류 3회로 중단 / 마지막: 2026-11-16 MAT_VALUE ORA-12702: invalid NLS parameter string used in SQL function)
+dwmig@dprmatld01[/home/dwmig/migration/shell]
 
->>Query Run In:질의 결과 2
