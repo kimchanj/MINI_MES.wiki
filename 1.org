@@ -1,43 +1,157 @@
--- 1) SHIPMENT 차이 값 (12건)
-SELECT SHIP_ID, DIFF_COL_NM, SUBSTR(SRC_VAL, 1, 40) AS DR_VAL, SUBSTR(TGT_VAL, 1, 40) AS DBAAS_VAL
+-- ============================================================
+-- 파일명 : verify_cross_check.sql   (현업 확인용, 읽기 전용)
+-- 접속   : MATL_RPT 테이블을 조회할 수 있는 계정 (DBeaver / SQL Developer)
+-- 용도   : AS-IS(DR) 와 DBaaS 대사 결과를 조회한다. 1번부터 순서대로 보면 된다.
+--
+-- 쿼리 요약 (필요한 것만 골라 실행)
+--   1  월별 요약                 : 달마다 이상이 있는지 한눈에
+--   2  차이가 있는 일자           : 어느 날, 어느 테이블에 차이가 있는지
+--   3  차이 요약                 : 종류/원인별 몇 SHIP 인지
+--   4  삭제/누락 SHIP 목록       : 한쪽에만 있는 SHIP (현업이 원인 기록)
+--   5  값/건수가 다른 SHIP 목록   : 양쪽에 있으나 내용이 다른 SHIP
+--   6  어떤 컬럼이 다른가         : 컬럼별 차이 건수
+--   7  SHIP 1건 상세             : 한 SHIP 의 컬럼별 DR 값/DBaaS 값
+--   8  확인 메모 기록            : 삭제 원인 등을 CHECK_NOTE 에 기록 (권한이 있을 때)
+--   9  직접 확인(선택)           : 로그와 무관하게 건수를 직접 세어 대조 (DB 링크 계정 필요)
+--
+-- 용어
+--   DR = AS-IS(YMS_DR),  DBAAS = TO-BE.
+--   [날짜/번호 바꾸는 법] 입력창은 뜨지 않는다. 메모장 등에서 아래 값을 찾아 바꾸기(전체)로 고친 뒤 실행한다.
+--        조회 시작일  2026-10-01   (포함)      조회 종료일  2026-12-01   (미포함)
+--        하루 확인일  2026-11-16                SHIP_ID      4607106
+--     예) 11월만 보려면 2026-10-01 -> 2026-11-01,  2026-12-01 -> 2026-12-01 로 바꾼다.
+--         (7번 SHIP 상세, 9번 직접 확인은 SHIP_ID / 하루 확인일만 바꾸면 된다)
+--   종류(DIFF_TYPE)  DR에만 있음 / DBaaS에만 있음 / 건수가 다름 / 값이 다름   (아래 쿼리 결과에 한글 설명이 같이 나옴)
+--   원인(CAUSE_CODE)
+--     DR_NEWER     DR 의 UPDATE_TIME 이 더 최근 (이관 이후 DR 에서 수정됨)
+--     TOBE_NEWER   DBaaS 의 UPDATE_TIME 이 더 최근
+--     UPDTIME_ONLY 다른 컬럼은 같고 UPDATE_TIME 만 다름
+--     MIXED        한 SHIP 안에 위 원인이 섞여 있음
+--     DATE_MOVED   한쪽에서 SHIP_DATE 가 바뀌어 날짜가 어긋남
+--     UNKNOWN      원인 판정 불가. SHIPMENT 는 UPDATE_TIME 이 없어 방향을 못 가림 -> 6, 7번의 컬럼 상세로 확인
+--     TIMING       처음엔 달랐으나 다시 확인하니 같아짐
+--     (비어 있음)  DR/DBaaS 한쪽에만 있는 SHIP 은 원인을 적지 않는다 -> 현업이 8번으로 CHECK_NOTE 에 기록
+--   DBaaS 에만 있는 SHIP 은 DR 에서 삭제된 것과 DBaaS 에 직접 올린 것이 함께 나온다. 구분은 현업이 CHECK_NOTE 에 적는다.
+-- ============================================================
+
+
+-- ===== 1. 월별 요약 ===========================================
+-- DAYS_CHECKED 가 그 달 일수(이번 달은 어제까지)와 같고 DIFF_DAYS 가 0 이면 그 달은 건수/값이 모두 일치
+SELECT YM AS 월, TABLE_NM AS 테이블, DAYS_CHECKED AS 확인일수, OK_DAYS AS 일치일수, DIFF_DAYS AS 차이일수,
+       SRC_CNT AS DR건수, TGT_CNT AS DBAAS건수, DIFF_SHIPS AS 차이SHIP수
+  FROM MATL_RPT.V_VERIFY_MONTH_SUMMARY
+ ORDER BY YM DESC, TABLE_NM;
+
+
+-- ===== 2. 차이가 있는 일자 ====================================
+-- 건수차이가 0 이어도 차이SHIP수가 있으면 "건수는 같지만 값이 다른 SHIP" 이 있다는 뜻
+-- 확인했지만 차이가 없는 날도 보려면 RESULT = 'DIFF' 조건을 지운다 (차이 없는 날도 한 줄씩 남아 있음 = 검증했다는 증거)
+SELECT VERIFY_DT AS 일자, TABLE_NM AS 테이블, SRC_CNT AS DR건수, TGT_CNT AS DBAAS건수, DIFF_CNT AS 건수차이, DIFF_SHIPS AS 차이SHIP수
+  FROM MATL_RPT.V_VERIFY_CNT_LATEST
+ WHERE VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
+   AND RESULT = 'DIFF'
+ ORDER BY VERIFY_DT, TABLE_NM;
+
+
+-- ===== 3. 차이 요약 (종류/원인별 SHIP 수) ======================
+SELECT TABLE_NM AS 테이블,
+       DECODE(DIFF_TYPE, 'ONLY_SRC', 'DR에만 있음', 'ONLY_TGT', 'DBaaS에만 있음', 'CNT_DIFF', '건수가 다름', 'HASH_DIFF', '값이 다름') AS 종류,
+       NVL(CAUSE_CODE, '(없음)') AS 원인, STATUS AS 상태, COUNT(*) AS SHIP수
+  FROM MATL_RPT.VERIFY_SHIP_LOG
+ WHERE VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
+ GROUP BY TABLE_NM, DIFF_TYPE, NVL(CAUSE_CODE, '(없음)'), STATUS
+ ORDER BY TABLE_NM, DIFF_TYPE, 3;
+
+
+-- ===== 4. 삭제/누락 SHIP 목록 (한쪽에만 있는 SHIP) =============
+-- 처음발견 = 처음 발견된 시각, 마지막확인 = 마지막으로 확인된 시각. 원인 확인 후 8번으로 메모를 남긴다.
+SELECT SHIP_ID, TABLE_NM AS 테이블, DIFF_DESC AS 종류, SHIP_DATE, M_TYPE, VENDOR, MATERIAL, PO_NO, FNAME, INFILE_DATE,
+       SRC_CNT AS DR건수, TGT_CNT AS DBAAS건수, STATUS AS 상태, FIRST_SEEN AS 처음발견, LAST_SEEN AS 마지막확인, CHECK_NOTE AS 확인메모
+  FROM MATL_RPT.V_VERIFY_SHIP_OPEN
+ WHERE DIFF_TYPE IN ('ONLY_SRC', 'ONLY_TGT')
+   AND VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
+ ORDER BY SHIP_ID, TABLE_NM;
+
+
+-- ===== 5. 값/건수가 다른 SHIP 목록 =============================
+SELECT SHIP_ID, TABLE_NM AS 테이블, DIFF_DESC AS 종류, CAUSE_CODE AS 원인, SHIP_DATE, M_TYPE, VENDOR, MATERIAL,
+       SRC_CNT AS DR건수, TGT_CNT AS DBAAS건수, STATUS AS 상태, FIRST_SEEN AS 처음발견, LAST_SEEN AS 마지막확인
+  FROM MATL_RPT.V_VERIFY_SHIP_OPEN
+ WHERE DIFF_TYPE IN ('CNT_DIFF', 'HASH_DIFF')
+   AND VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
+ ORDER BY CAUSE_CODE, SHIP_ID, TABLE_NM;
+
+
+-- ===== 6. 어떤 컬럼이 다른가 (컬럼별 차이) ======================
+-- 행수 = 다른 행(UNIT 은 MATERIAL_UNIT_ID 단위) 수,  SHIP수 = 해당 컬럼이 다른 SHIP 수
+SELECT TABLE_NM AS 테이블, DIFF_COL_NM AS 컬럼, NVL(CAUSE_CODE, '(없음)') AS 원인, DIRECTION AS 방향,
+       COUNT(*) AS 행수, COUNT(DISTINCT SHIP_ID) AS SHIP수
   FROM MATL_RPT.VERIFY_DIFF_DETAIL
- WHERE RUN_ID = 'VERIFY_20261119_125526' AND TABLE_NM = 'MAT_SHIPMENT'
+ WHERE VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
+ GROUP BY TABLE_NM, DIFF_COL_NM, NVL(CAUSE_CODE, '(없음)'), DIRECTION
+ ORDER BY 행수 DESC;
+
+-- 6-1. SHIPMENT 에서 다른 값 (SHIPMENT 차이는 보통 건수가 적어 값을 바로 볼 수 있음)
+SELECT SHIP_ID, DIFF_COL_NM AS 컬럼, SUBSTR(SRC_VAL, 1, 60) AS DR값, SUBSTR(TGT_VAL, 1, 60) AS DBAAS값
+  FROM MATL_RPT.VERIFY_DIFF_DETAIL
+ WHERE TABLE_NM = 'MAT_SHIPMENT'
+   AND VERIFY_DT >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND VERIFY_DT < TO_DATE('2026-12-01', 'YYYY-MM-DD')
  ORDER BY SHIP_ID, DIFF_COL_NM;
 
-SHIP_ID	DIFF_COL_NM	DR_VAL	DBAAS_VAL
-4,606,693	VERIDATE	2026-11-18 14:32:19	2026-11-18 14:44:47
-4,607,061	VERIDATE	2026-11-13 15:55:29	2026-11-16 18:23:03
-4,607,200	VERIDATE	2026-11-18 17:38:38	2026-11-18 17:46:45
-4,607,212	VERIDATE	2026-11-13 16:48:00	2026-11-16 17:23:17
-4,607,222	VERIDATE	2026-11-18 17:38:39	2026-11-18 17:46:46
-4,607,237	VERIDATE	2026-11-18 17:39:03	2026-11-18 17:23:51
-4,607,253	VERIDATE	2026-11-18 17:38:40	2026-11-18 17:46:46
-4,607,265	VERIDATE	2026-11-13 16:50:57	2026-11-17 16:23:03
-4,607,266	VERIDATE	2026-11-13 16:50:57	2026-11-17 16:23:03
-4,607,269	VERIDATE	2026-11-18 17:39:04	2026-11-18 17:23:51
-4,608,202	VERIDATE	2026-11-16 10:31:32	2026-11-16 03:11:34
-4,610,502	VERIDATE	[NULL]	2026-11-18 07:18:51
-4,610,502	VERIFY	[NULL]	Y
+
+-- ===== 7. SHIP 1건 상세 ======================================
+-- UNIT 은 MATERIAL_UNIT_ID(PK_VAL) 별로 다른 컬럼이 한 줄씩. 컬럼이 #ROW_ONLY_SRC / #ROW_ONLY_TGT 이면 그 UNIT 행이 한쪽에만 있다는 뜻
+SELECT TABLE_NM AS 테이블, PK_VAL AS UNIT_ID, DIFF_COL_NM AS 컬럼, SRC_VAL AS DR값, TGT_VAL AS DBAAS값,
+       SRC_UPD_TIME AS DR수정시각, TGT_UPD_TIME AS DBAAS수정시각, DIRECTION AS 방향, CAUSE_CODE AS 원인
+  FROM MATL_RPT.VERIFY_DIFF_DETAIL
+ WHERE SHIP_ID = 4607106
+ ORDER BY TABLE_NM, PK_VAL, DIFF_COL_NM;
 
 
-SHIP_ID	SHIPMENT_CAUSE	UNIT_CAUSE
-4,606,693	UNKNOWN	[NULL]
-4,607,061	UNKNOWN	UPDTIME_ONLY
-4,607,200	UNKNOWN	[NULL]
-4,607,212	UNKNOWN	UPDTIME_ONLY
-4,607,222	UNKNOWN	[NULL]
-4,607,237	UNKNOWN	[NULL]
-4,607,253	UNKNOWN	[NULL]
-4,607,265	UNKNOWN	UPDTIME_ONLY
-4,607,266	UNKNOWN	UPDTIME_ONLY
-4,607,269	UNKNOWN	[NULL]
-4,608,202	UNKNOWN	UPDTIME_ONLY
-4,610,502	UNKNOWN	UPDTIME_ONLY
+-- ===== 8. 확인 메모 기록 (CHECK_NOTE 갱신 권한이 있는 계정만) =====
+-- 삭제/누락 원인을 확인했을 때 적는다. (예: 'DR 삭제', 'DBaaS 직접 업로드', '사이트에서 삭제')
+-- UPDATE MATL_RPT.VERIFY_SHIP_LOG
+--    SET CHECK_NOTE = '현업 확인: DR 에서 삭제됨 (2026-11-19 홍길동)'
+--  WHERE SHIP_ID = 4607106 AND DIFF_TYPE IN ('ONLY_SRC', 'ONLY_TGT');
+-- COMMIT;
 
--- 2) 같은 SHIP 들의 UNIT 차이가 있는지 (SHIPMENT 차이와 겹치는지)
-SELECT s.SHIP_ID, s.CAUSE_CODE AS SHIPMENT_CAUSE, u.CAUSE_CODE AS UNIT_CAUSE
-  FROM MATL_RPT.VERIFY_SHIP_LOG s
-  LEFT JOIN MATL_RPT.VERIFY_SHIP_LOG u
-    ON u.SHIP_ID = s.SHIP_ID AND u.TABLE_NM = 'MAT_MATERIAL_UNIT' AND u.LAST_RUN_ID = s.LAST_RUN_ID
- WHERE s.TABLE_NM = 'MAT_SHIPMENT' AND s.LAST_RUN_ID = 'VERIFY_20261119_125526'
- ORDER BY s.SHIP_ID;
+
+-- ===== 9. 직접 확인 (선택) ====================================
+-- 로그를 믿어도 되는지 확인하려면, 로그와 무관한 단순 SELECT 로 건수를 직접 세어 2번 결과와 대조한다.
+-- 주의: DR 조회(@YMS_DR)는 DB 링크가 있는 계정(IF_MATWP)에서만 실행된다. 현업 조회 계정에서는 DBaaS 쪽 건수(9-1 위쪽 두 줄)만 가능.
+-- 하루 전체를 링크로 조인하면 매우 느리므로 건수는 양쪽에서 따로 센다. MAT_VALUE 는 건수가 매우 커서 하루치도 오래 걸린다.
+
+-- 9-1. 하루 건수 (2번의 DR건수 / DBAAS건수와 같아야 함)
+SELECT 'DBAAS' AS 구분, 'SHIPMENT' AS 테이블, COUNT(*) AS 건수 FROM MATL_RPT.MAT_SHIPMENT
+ WHERE SHIP_DATE >= TO_DATE('2026-11-16', 'YYYY-MM-DD') AND SHIP_DATE < TO_DATE('2026-11-16', 'YYYY-MM-DD') + 1
+UNION ALL
+SELECT 'DBAAS', 'UNIT', COUNT(*) FROM MATL_RPT.MAT_MATERIAL_UNIT
+ WHERE SHIP_DATE >= TO_DATE('2026-11-16', 'YYYY-MM-DD') AND SHIP_DATE < TO_DATE('2026-11-16', 'YYYY-MM-DD') + 1
+UNION ALL
+SELECT 'DR', 'SHIPMENT', COUNT(*) FROM MAT_SHIPMENT@YMS_DR
+ WHERE SHIP_DATE >= TO_DATE('2026-11-16', 'YYYY-MM-DD') AND SHIP_DATE < TO_DATE('2026-11-16', 'YYYY-MM-DD') + 1
+UNION ALL
+SELECT 'DR', 'UNIT', COUNT(*) FROM MAT_MATERIAL_UNIT@YMS_DR
+ WHERE SHIP_DATE >= TO_DATE('2026-11-16', 'YYYY-MM-DD') AND SHIP_DATE < TO_DATE('2026-11-16', 'YYYY-MM-DD') + 1;
+
+-- 9-2. SHIP 1건의 UNIT 판정 컬럼 비교 (결과가 나오는 행이 양쪽이 다른 UNIT. 7번 상세와 같은 결론이 나와야 함)
+SELECT 'DR 에만(또는 값이 다름)' AS 구분, a.* FROM (
+  SELECT MATERIAL_UNIT_ID, D_DATE, D_NAME, RESULT, INSPECTION_RESULT, SCOMMENT, UPDATE_TIME
+    FROM MAT_MATERIAL_UNIT@YMS_DR WHERE SHIP_ID = 4607106
+  MINUS
+  SELECT MATERIAL_UNIT_ID, D_DATE, D_NAME, RESULT, INSPECTION_RESULT, SCOMMENT, UPDATE_TIME
+    FROM MATL_RPT.MAT_MATERIAL_UNIT WHERE SHIP_ID = 4607106) a
+UNION ALL
+SELECT 'DBaaS 에만(또는 값이 다름)', b.* FROM (
+  SELECT MATERIAL_UNIT_ID, D_DATE, D_NAME, RESULT, INSPECTION_RESULT, SCOMMENT, UPDATE_TIME
+    FROM MATL_RPT.MAT_MATERIAL_UNIT WHERE SHIP_ID = 4607106
+  MINUS
+  SELECT MATERIAL_UNIT_ID, D_DATE, D_NAME, RESULT, INSPECTION_RESULT, SCOMMENT, UPDATE_TIME
+    FROM MAT_MATERIAL_UNIT@YMS_DR WHERE SHIP_ID = 4607106) b;
+
+
+-- ===== 권장 확인 순서 ==========================================
+-- 1) 1번으로 달별 이상 확인 -> 차이가 있는 달이면 2번으로 일자 확인
+-- 2) 3번으로 종류/원인별 규모 파악 -> 4번(삭제/누락)과 5번(값 차이)으로 SHIP 목록 확인
+-- 3) 임의 SHIP 몇 건을 골라 7번 상세를 보고, 필요하면 9번으로 직접 대조
+-- 4) 4번의 삭제/누락 SHIP 은 원인을 확인한 뒤 8번으로 CHECK_NOTE 에 기록
