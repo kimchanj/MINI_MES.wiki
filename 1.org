@@ -1,19 +1,219 @@
-whoami; hostname; date
-echo $ORACLE_HOME $ORACLE_SID $TNS_ADMIN $NLS_LANG
+# 운영 DB 전환 인수인계용 환경 정보 수집 가이드 (월요일 오전 실행)
+
+작성: 2026-11-20 (금). 실행 예정: 2026-11-23 (월) 오전. 리뷰: 같은 날 13:00.
+목적: 현재 임시 클라우드 DB(`dprmatld01`)의 셋업 현황을 뽑아, 12월 2주차 ZDLRA 백업·복원 후 새 DBaaS(`mwpcoa`)에서 **복원으로 따라오는 것**과 **직접 셋업할 것**을 구분하는 인수인계 문서의 재료로 쓴다.
+
+## 0. 먼저 읽을 것
+
+- 모든 명령과 쿼리는 **읽기 전용**이다. 데이터, 크론, 파일을 바꾸지 않는다.
+- 결과를 회신할 때 **비밀번호가 보이면 `****`로 가린다.** 특히 스크립트의 `DB_CONN` 줄. (2번 블록은 비밀번호를 자동으로 가리도록 만들었지만 붙여넣기 전에 눈으로 한 번 더 확인한다.)
+- `cat run_sync_v2.sh` 처럼 스크립트 전체를 출력하지 않는다. 비밀번호가 들어 있다.
+- 월요일 09:00에 검증 크론이 돌고 있을 수 있다. 아래 쿼리는 가벼워서 같이 돌려도 된다.
+- 권한이 없어 `ORA-00942`(테이블 또는 뷰 없음)가 나면 그 항목은 건너뛰고 5번(인프라 확인 요청)에 옮긴다.
+- 회신 방법: 블록마다 `[1]`, `[2]` 처럼 번호를 붙여 출력을 그대로 붙여넣는다. 길면 블록별로 나눠도 된다.
+
+실행 위치와 계정:
+
+| 번호 | 내용 | 어디서 | 계정 |
+|---|---|---|---|
+| 1 | 서버(OS) 환경 | 서버 터미널 | `dwmig` |
+| 2 | 배치 파일 점검 | 서버 터미널 | `dwmig` |
+| 3 | DB 현황 (스키마 소유자) | DBeaver | `MATL_RPT` |
+| 4 | DB 현황 (배치 계정, DB 링크) | DBeaver | `IF_MATWP` |
+| 5 | 인프라 확인 요청 | 질문 목록 | (인프라 담당) |
+
+## 1. 서버(OS) 환경 — `dwmig@dprmatld01`
+
+```bash
+whoami; id; hostname; date
+uname -a
+cat /etc/os-release
+echo "ORACLE_HOME=$ORACLE_HOME"; echo "ORACLE_SID=$ORACLE_SID"; echo "TNS_ADMIN=$TNS_ADMIN"; echo "NLS_LANG=$NLS_LANG"
+echo "PATH=$PATH"
 which sqlplus
-ls -l ~/migration/shell ~/migration/sql
+sqlplus -V
+locale
+df -h /home
+ls -ld /home/dwmig /home/dwmig/migration /home/dwmig/migration/shell /home/dwmig/migration/sql /home/dwmig/migration/log
+grep -n "ORACLE\|NLS_LANG\|TNS_ADMIN" ~/.bash_profile ~/.bashrc
+ls -l $ORACLE_HOME/network/admin
+cat $ORACLE_HOME/network/admin/tnsnames.ora
+cat $ORACLE_HOME/network/admin/sqlnet.ora
 crontab -l
 chage -l dwmig
-grep -n "ORACLE_HOME\|NLS_LANG" ~/migration/shell/run_sync_v2.sh
+ls -l /etc/cron.allow /etc/cron.deny
+ps -ef | grep [c]rond
+```
 
+**확인 포인트**
+- `ORACLE_HOME`, `NLS_LANG`, `TNS_ADMIN`: 새 서버에서도 같은 경로·값인지 비교할 기준이다. 스크립트가 쉘 안에서 직접 지정하는지, 로그인 환경을 쓰는지 2번에서 같이 본다.
+- `tnsnames.ora`, `sqlnet.ora`: 접속 별칭이 있으면 새 서버에도 필요하다. 없다면 스크립트가 `host:port/service` 형식을 직접 쓰는 것이다.
+- `crontab -l`: 일배치(07:00), dd(08:00, 08:30은 없음), 검증 줄 4개. 검증 줄은 전환 전에 끝났거나 정리돼 있어야 한다.
+- `chage -l`: 계정·비밀번호 만료일. 새 서버의 만료 정책과 비교한다.
 
--- IF_MATWP 와 MATL_RPT 각각으로 실행 (DBA 권한이 필요한 항목은 인프라에 요청)
-SELECT PARAMETER, VALUE FROM NLS_DATABASE_PARAMETERS WHERE PARAMETER IN ('NLS_CHARACTERSET', 'NLS_NCHAR_CHARACTERSET');
+## 2. 배치 파일 점검 — `dwmig@dprmatld01`
+
+```bash
+ls -l ~/migration/shell ~/migration/sql
+wc -l ~/migration/shell/*.sh ~/migration/sql/*.sql
+ls ~/migration/log | wc -l
+du -sh ~/migration/log
+grep -n "ORACLE_HOME\|NLS_LANG\|TIMEOUT_SEC\|DELAY_SEC\|BENIGN_ORA_CODES" ~/migration/shell/*.sh
+grep -n "DB_CONN=" ~/migration/shell/*.sh | sed 's#/[^@/"]*@#/****@#'
+ls -l ~/crontab.bak*
+```
+
+**확인 포인트**
+- 마지막 `DB_CONN` 줄은 비밀번호를 `****`로 가려 접속 호스트·포트·서비스명만 보이게 한다. 이 값이 새 DBaaS 주소(`10.172.187.x`, `mwpcoa`)로 바뀌어야 하는 항목이다. 출력에 비밀번호가 보이면 붙여넣지 말고 다시 가린다.
+- 파일 목록에서 **운영용**과 **일회성(이관·보정용)** 을 구분한다. 운영용 5종은 아래와 같다.
+  - `run_sync_v2.sh`, `daily_sync_v2_run.sql`, `dd_sync_run.sql`
+  - `run_verify.sh`, `verify_run.sql`
+- 기존 `run_daily_sync.sh`, `daily_sync_run.sql`은 롤백용으로만 남겨 둔 파일이다. 새 서버로 옮길지 정리한다.
+- 로그 폴더 용량과 개수로 보관·정리 기준을 정한다.
+
+## 3. DB 현황 — `MATL_RPT` 접속 (DBeaver)
+
+여러 문장을 한 번에 실행한다. DBeaver는 `Alt+X`(스크립트 실행), 결과는 탭별로 나온다.
+
+```sql
+-- [3-1] 접속 정보
+SELECT USER AS 접속계정,
+       SYS_CONTEXT('USERENV', 'DB_NAME') AS DB_NAME,
+       SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS 서비스명,
+       SYS_CONTEXT('USERENV', 'CON_NAME') AS 컨테이너명,
+       SYS_CONTEXT('USERENV', 'SERVER_HOST') AS 서버호스트
+  FROM DUAL;
+
+-- [3-2] 버전, 문자셋, 기본 속성
 SELECT * FROM PRODUCT_COMPONENT_VERSION;
-SELECT USERNAME, ACCOUNT_STATUS, EXPIRY_DATE FROM USER_USERS;
-SELECT OBJECT_TYPE, COUNT(*) AS CNT FROM USER_OBJECTS GROUP BY OBJECT_TYPE ORDER BY 1;
-SELECT SEGMENT_TYPE, ROUND(SUM(BYTES) / 1024 / 1024 / 1024, 1) AS GB FROM USER_SEGMENTS GROUP BY SEGMENT_TYPE ORDER BY 2 DESC;
-SELECT DB_LINK, USERNAME, HOST FROM USER_DB_LINKS;
-SELECT JOB_NAME, ENABLED FROM USER_SCHEDULER_JOBS;
+SELECT PARAMETER, VALUE FROM NLS_DATABASE_PARAMETERS WHERE PARAMETER IN ('NLS_CHARACTERSET', 'NLS_NCHAR_CHARACTERSET', 'NLS_LANGUAGE', 'NLS_TERRITORY');
+SELECT PROPERTY_NAME, PROPERTY_VALUE FROM DATABASE_PROPERTIES;
+
+-- [3-3] 계정, 표 공간 사용량
+SELECT USERNAME, ACCOUNT_STATUS, EXPIRY_DATE, DEFAULT_TABLESPACE, TEMPORARY_TABLESPACE, CREATED FROM USER_USERS;
+SELECT TABLESPACE_NAME, MAX_BYTES, BYTES FROM USER_TS_QUOTAS;
+SELECT TABLESPACE_NAME, ROUND(SUM(BYTES) / 1024 / 1024 / 1024, 1) AS GB FROM USER_SEGMENTS GROUP BY TABLESPACE_NAME ORDER BY 2 DESC;
+
+-- [3-4] 객체 요약
+SELECT OBJECT_TYPE, STATUS, COUNT(*) AS 개수 FROM USER_OBJECTS GROUP BY OBJECT_TYPE, STATUS ORDER BY 1, 2;
+SELECT OBJECT_TYPE, OBJECT_NAME, STATUS FROM USER_OBJECTS
+ WHERE OBJECT_TYPE NOT IN ('TABLE', 'INDEX', 'LOB', 'TABLE PARTITION', 'INDEX PARTITION', 'TABLE SUBPARTITION', 'INDEX SUBPARTITION', 'LOB PARTITION')
+ ORDER BY OBJECT_TYPE, OBJECT_NAME;
+
+-- [3-5] 테이블 목록과 크기 (행 수는 통계 기준)
+SELECT TABLE_NAME, NUM_ROWS, PARTITIONED, LAST_ANALYZED FROM USER_TABLES ORDER BY TABLE_NAME;
+SELECT SEGMENT_NAME, SEGMENT_TYPE, ROUND(SUM(BYTES) / 1024 / 1024 / 1024, 2) AS GB
+  FROM USER_SEGMENTS GROUP BY SEGMENT_NAME, SEGMENT_TYPE ORDER BY 3 DESC FETCH FIRST 40 ROWS ONLY;
+SELECT TABLE_NAME, PARTITIONING_TYPE, SUBPARTITIONING_TYPE, PARTITION_COUNT FROM USER_PART_TABLES ORDER BY 1;
+
+-- [3-6] 인덱스, 시퀀스, 동의어, 트리거
+SELECT TABLE_NAME, INDEX_NAME, UNIQUENESS, STATUS FROM USER_INDEXES ORDER BY 1, 2;
+SELECT SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT_BY, CACHE_SIZE, LAST_NUMBER FROM USER_SEQUENCES ORDER BY 1;
+SELECT SYNONYM_NAME, TABLE_OWNER, TABLE_NAME, DB_LINK FROM USER_SYNONYMS ORDER BY 1;
+SELECT TRIGGER_NAME, TABLE_NAME, STATUS FROM USER_TRIGGERS ORDER BY 1;
+
+-- [3-7] 권한 (부여한 것, 받은 것)
+SELECT GRANTEE, TABLE_NAME, PRIVILEGE FROM USER_TAB_PRIVS_MADE ORDER BY 1, 2, 3;
 SELECT * FROM USER_ROLE_PRIVS;
 SELECT * FROM USER_SYS_PRIVS;
+SELECT OWNER, TABLE_NAME, PRIVILEGE FROM USER_TAB_PRIVS_RECD ORDER BY 1, 2;
+
+-- [3-8] 스케줄러 작업, DB 링크
+SELECT JOB_NAME, ENABLED, STATE, REPEAT_INTERVAL FROM USER_SCHEDULER_JOBS;
+SELECT JOB, WHAT, NEXT_DATE, BROKEN FROM USER_JOBS;
+SELECT DB_LINK, USERNAME, HOST, CREATED FROM USER_DB_LINKS;
+
+-- [3-9] 운영 도구 현재 상태 (전환 시점 비교 기준)
+SELECT * FROM MATL_RPT.SYNC_WATERMARK;
+SELECT * FROM MATL_RPT.SYNC_CONTROL;
+SELECT * FROM (SELECT * FROM MATL_RPT.SYNC_RUN_LOG ORDER BY START_TIME DESC) WHERE ROWNUM <= 5;
+SELECT * FROM MATL_RPT.VERIFY_RUN_LOG ORDER BY RUN_ID DESC FETCH FIRST 3 ROWS ONLY;
+```
+
+**확인 포인트**
+- `[3-1]` 서비스명과 컨테이너명: 새 DB의 서비스명(`mwpcoa`)과 비교하고, 접속 문자열 변경 항목으로 쓴다. 컨테이너명이 있으면 PDB 구조이다.
+- `[3-2]`: 새 DB와 문자셋이 같아야 한다. 버전과 패치 수준(RU)은 5번에서 인프라에 같이 확인한다.
+- `[3-4]`: `INVALID` 객체가 있으면 전환 전에 정리한다.
+- `[3-5]`: 백업 용량과 시간을 줄이려고 정리할 후보(임시 작업 테이블, 오래된 백업 테이블)를 고른다. 예: `VERIFY_*` 작업 테이블, `DD_UPD_BAK`, `SYNC_DEL_BAK_*`, PARAM_CODE 보정 백업, 2천만 건 규모의 `MAT_SPEC_DETAIL_LOG`.
+- `[3-6]` 시퀀스: `SEQ_SHIP_ID`(6,000,000부터), `SEQ_MATERIAL_UNIT_ID`(250,000,000부터), `SEQ_FID`(5,000,000부터)가 전환 후에도 이어지는지 본다. 값은 복원 시점 기준이다.
+- `[3-9]`: 워터마크(`DAILY_SYNC`, `DD_SYNC`)와 킬 스위치 상태. 전환 절차에서 "백업 전 값"과 "복원 후 값"을 비교하는 기준이다.
+
+## 4. DB 현황 — `IF_MATWP` 접속 (DBeaver)
+
+```sql
+-- [4-1] 접속 정보와 계정 상태
+SELECT USER AS 접속계정, SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS 서비스명, SYS_CONTEXT('USERENV', 'CON_NAME') AS 컨테이너명 FROM DUAL;
+SELECT USERNAME, ACCOUNT_STATUS, EXPIRY_DATE, DEFAULT_TABLESPACE, CREATED FROM USER_USERS;
+
+-- [4-2] DB 링크 (YMS_DR 소유 계정)
+SELECT DB_LINK, USERNAME, HOST, CREATED FROM USER_DB_LINKS;
+
+-- [4-3] DB 링크 연결 시험 (가벼운 조회)
+SELECT GLOBAL_NAME FROM GLOBAL_NAME@YMS_DR;
+SELECT COUNT(*) AS DR_SHIPMENT_건수 FROM MAT_SHIPMENT@YMS_DR WHERE INFILE_DATE >= TRUNC(SYSDATE) - 1 AND INFILE_DATE < TRUNC(SYSDATE);
+
+-- [4-4] 권한
+SELECT * FROM USER_ROLE_PRIVS;
+SELECT * FROM USER_SYS_PRIVS;
+SELECT OWNER, TABLE_NAME, PRIVILEGE FROM USER_TAB_PRIVS_RECD ORDER BY 1, 2;
+
+-- [4-5] 객체
+SELECT OBJECT_TYPE, STATUS, COUNT(*) AS 개수 FROM USER_OBJECTS GROUP BY OBJECT_TYPE, STATUS ORDER BY 1, 2;
+SELECT SYNONYM_NAME, TABLE_OWNER, TABLE_NAME FROM USER_SYNONYMS ORDER BY 1;
+SELECT JOB_NAME, ENABLED, STATE FROM USER_SCHEDULER_JOBS;
+```
+
+**확인 포인트**
+- `[4-2]` `HOST`: YMS_DR의 접속 대상(호스트, 포트, 서비스)이 보인다. 새 DBaaS(`10.172.187.x` 대역)에서 이 호스트로 나가는 방화벽 해제 항목이다.
+- `[4-3]`: 연결 시험은 지금 임시 DB 기준이다. 새 DB에서는 같은 쿼리로 복원 후 동작 확인을 한다.
+- `[4-4]`: 배치가 쓰는 권한(`MATL_RPT` 객체에 대한 SELECT, INSERT, UPDATE, DELETE)이 복원에 포함되는지 확인하는 기준이다.
+
+## 5. 인프라(DS 인프라, 플랫폼그룹)에 확인할 질문
+
+쿼리로는 알 수 없는 항목이다. 월요일 리뷰에서 담당자에게 묻거나 사전에 메일로 보낸다.
+
+1. **복원 방식과 단위**: DB 전체인지 PDB인지, DB 이름이 `mwpcoa`로 바뀌는지(DUPLICATE), 데이터파일 경로를 바꾸는지.
+2. **버전과 패치**: 새 DB의 오라클 버전, RU, `COMPATIBLE`이 현재와 같거나 높은지. 문자셋 일치 여부.
+3. **복원에 포함되는 것**: spfile(파라미터), 패스워드 파일, TDE 지갑, 감사 설정. 포함되지 않는 것은 새 DB에서 직접 설정해야 한다.
+4. **전환 중 유실 방지**: 백업 시점부터 전환 시점 사이에 현장이 TO-BE에 직접 올린 SHIP(`SHIP_ID ≥ 6,000,000`)이 복원본에 빠진다. 증분 백업이나 아카이브 로그로 따라잡는지, 아니면 업로드를 잠시 멈추는지.
+5. **네트워크**: 새 DB의 리스너, 서비스명, 접속 방식. 새 DB에서 YMS_DR로의 방화벽. 현업 PC, DBeaver, 출하성적서 2.0 파서, 노리시스템 접속 대상 변경 방법과 시점.
+6. **서버(OS) 구성**: 새 서버에 `dwmig` 계정, 크론 사용 권한, sqlplus 클라이언트, `/home/dwmig/migration` 폴더를 누가 어떻게 준비하는지. 서버 시계가 KST인지.
+7. **보안 정책**: DBaaS 표준 비밀번호 정책(만료 주기, 잠금), 배치 계정(`IF_MATWP`)의 만료 방지 방법. 복원 후 비밀번호 변경 시점과 담당.
+8. **DBA 권한이 필요한 항목** (우리 계정으로 조회가 안 되면 요청): 파라미터 목록, 표 공간과 데이터파일 구성, 프로파일, 디렉터리 객체, 네트워크 ACL, 메일 발송 설정(만료 메일 관련 테이블이 있어 SMTP와 ACL 의존이 있는지), 외부 테이블 사용 여부.
+
+DBA 권한이 있는 계정으로 직접 뽑을 수 있다면 아래를 쓴다. 없으면 인프라에 요청한다.
+
+```sql
+SELECT NAME, DBID, CREATED, LOG_MODE, OPEN_MODE, CDB FROM V$DATABASE;
+SELECT INSTANCE_NAME, HOST_NAME, VERSION FROM V$INSTANCE;
+SELECT NAME, VALUE FROM V$PARAMETER WHERE ISDEFAULT = 'FALSE' ORDER BY NAME;
+SELECT TABLESPACE_NAME, ROUND(SUM(BYTES) / 1024 / 1024 / 1024, 1) AS GB FROM DBA_DATA_FILES GROUP BY TABLESPACE_NAME ORDER BY 2 DESC;
+SELECT USERNAME, ACCOUNT_STATUS, PROFILE, EXPIRY_DATE, CREATED FROM DBA_USERS WHERE ORACLE_MAINTAINED = 'N' ORDER BY USERNAME;
+SELECT PROFILE, RESOURCE_NAME, LIMIT FROM DBA_PROFILES WHERE RESOURCE_TYPE = 'PASSWORD' ORDER BY PROFILE, RESOURCE_NAME;
+SELECT * FROM DBA_DIRECTORIES;
+SELECT * FROM DBA_DB_LINKS;
+SELECT * FROM V$ENCRYPTION_WALLET;
+SELECT OWNER, JOB_NAME, ENABLED FROM DBA_SCHEDULER_JOBS WHERE OWNER NOT IN ('SYS', 'SYSTEM');
+```
+
+## 6. 회신 방법과 이후 산출물
+
+월요일 실행 후 회신 순서:
+
+1. 블록 `[1]`(OS 환경), `[2]`(배치 파일), `[3-x]`(MATL_RPT), `[4-x]`(IF_MATWP) 출력을 번호 그대로 붙여넣는다.
+2. 오류가 난 항목은 오류 메시지와 번호만 알려 준다. (예: `[3-8] ORA-00942`)
+3. 5번 질문 중 월요일 오전까지 답이 나온 것이 있으면 같이 적는다.
+
+회신을 받으면 만들 **인수인계 문서(초안) 구성**:
+
+- 환경 현황: 서버, 계정, 파일, 크론, 접속 정보 (비밀번호 제외)
+- DB 현황: 스키마 객체, 권한, DB 링크, 시퀀스, 운영 테이블 상태
+- 복원으로 따라오는 것과 직접 셋업할 것 (항목별 담당과 확인 방법)
+- 전환 절차: 크론 중지 → 백업 → 복원 → 워터마크와 시퀀스 확인 → DB 링크 시험 → 크론 재개 → 정합성 확인
+- 인프라 질문 목록과 결정 사항
+- 운영 가이드 링크: `verify-run-guide.md`, `verify-schedule-guide.md`, `daily-batch-v2-design.md` 12장
+
+## 7. 주의
+
+- 이 문서의 쿼리와 명령은 현재 임시 DB(`dprmatld01`) 기준이다. 새 DBaaS가 열리면 같은 블록을 새 서버에서 한 번 더 실행해 두 결과를 비교하면 셋업 누락을 확인할 수 있다.
+- 비밀번호, 접속 문자열의 비밀번호 부분, 개인 정보는 이 문서와 회신에 포함하지 않는다.
