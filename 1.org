@@ -1,57 +1,46 @@
-인수인계 포인트 (2026-11-23)
+[박민호] 2026-11-23 11:03
+MAT_INSP_INFO 테이블에 인덱스 없고 데이터도 중복으로 들어가 있어요
 
-1. 계정 (비밀번호는 별도 전달)
-- MATL_RPT: 모든 객체 소유자, 현업/나태균님 조회 계정
-  프로파일 SEC_PROF (비밀번호 90일, 5회 실패 시 잠김, 현재 EXPIRED(GRACE)로 로그인 가능)
-  기본 TS TD_MAT, TEMP IMSI_TEMP
-  역할 CONNECT, RESOURCE, SELECT_CATALOG_ROLE
-  권한 CREATE TABLE/VIEW/SYNONYM/TRIGGER/SEQUENCE/PROCEDURE, CREATE ANY INDEX, ANY TABLE(조회/입력/수정/삭제/변경), UNLIMITED TABLESPACE
-- IF_MATWP: 배치 실행 계정 (데이터는 없고 동의어 62개와 DB 링크 YMS_DR만 보유)
-  프로파일 SEC_PROF, 현재 EXPIRED(GRACE)
-  역할 CONNECT, RESOURCE
-  권한 CREATE TABLE/SYNONYM/SEQUENCE/DATABASE LINK, ANY TABLE(조회/입력/수정/삭제/변경), UNLIMITED TABLESPACE
-  MATL_RPT 테이블 약 80개에 SELECT/INSERT/UPDATE/DELETE, 함수 FN_SAFE_TO_DATE, IS_NUMBER 실행
-- 외부 연동 계정 6개 (IF_EAI, IF_FABEAI, IF_GCS, IF_LED, IF_WP, YMSTP): MATL_RPT 패키지 실행만 가능, DEFAULT 프로파일(만료 없음)
+SELECT MWP_CODE, COUNT(*) AS cnt
+FROM MAT_INSP_INFO
+GROUP BY MWP_CODE
+HAVING COUNT(*) > 1;
 
-2. 패키지, 시퀀스, 동의어 (MATL_RPT 기준)
-- 패키지 7개: PKG_DAILY_SYNC(v1), IF_WP, IF_SEMIEAI, IF_FABEAI, IF_GCS, IF_LED, IF_TP
-  패키지 바디 INVALID 2개: PKG_DAILY_SYNC, IF_WP
-- 함수 2개: FN_SAFE_TO_DATE, IS_NUMBER
-- 뷰 6개 (INVALID 2개: MAT_WAFER_SHIPMENT, V_EXT_MAT_SHIPMENT)
-- 프로시저 SP_MIG2_*는 전체이관용 임시 프로시저라 인수 대상 제외
-- 시퀀스 25개: 이름 있는 9개 (11/23 값)
-  SEQ_SHIP_ID 6,006,903 / SEQ_MATERIAL_UNIT_ID 250,140,025 / SEQ_FID 5,002,200
-  SEQ_ITEM_ID 1,000,100 / SEQ_SPEC_ID 1,000,300 / SEQ_ORA_ERR_ID 60 / HIST 3개 1
-  나머지 16개는 IDENTITY 컬럼용(ISEQ$$_)
-- 동의어: IF_MATWP 62개 모두 MATL_RPT 대상, 대상 없는 3개(MIG_*, MIG2_*)는 무시
 
-3. 인덱스 (이관 대상 25개 테이블 조사, 사용 불가 인덱스 0개)
-- 수입검사 3개 (대용량 파티션)
-  MAT_SHIPMENT: PK(SHIP_ID), IDX01(MWP_CODE,M_TYPE,VENDOR,MATERIAL,SHIP_DATE), IDX02, IDX03(유니크)
-  MAT_MATERIAL_UNIT: PK(MATERIAL_UNIT_ID), 파티션 인덱스 5개 (01_NEW 유니크, 03/05/06_NEW, 07(D_DATE,M_TYPE,SHIP_DATE))
-  MAT_VALUE: PK 없음, 파티션 인덱스 2개 (01: SHIP_ID,ITEM_ID,.. / 02: MATERIAL_UNIT_ID,SHIP_ID,..,PARAM_CODE)
-- 스펙: MAT_SPEC_INFO PK(SPEC_ID)+IDX01(M_TYPE,VENDOR,MWP_CODE) / MAT_SPEC_DETAIL 3개(SPEC_ID,PARAMETER 유니크 등) / MAT_SPEC_DETAIL_LOG 2개
-- 기준정보: MAT_CODE 유니크 1개 / MAT_ITEM 2개(PK M_TYPE,ITEM_ID) / MAT_VENDOR_MANAGE PK / MAT_DIRECT_DELIVERY_MNGT 유니크
-- 이력, 요약: MATL_CPK_GRADE_SUM 2개 / MATL_EXPIRE_MAIL_HIST 1개 / MAT_CYLINDER_MNGT_HIST PK / MAT_FLOAD_LOG 1개 / MAT_WARNING_HIST 2개 / MAT_WP_PRODCT_DAILY 유니크 / MAT_WMAIL_NCR 유니크(이름 SYS_C007375, 시스템 자동 생성)
-- 인덱스 없음 8개: MAT_OCAP_HIST, MAT_INSP_INFO, MAT_TRACE_LOG, MAT_CYLINDER_MNGT, MAT_USERINFO, MAT_WMAIL, MAT_WMAIL_VENDOR, MAT_WP_DAILY_SUM
-- 규모: 인덱스 146개, 파티션 2,046개, 서브파티션 39,480개 (약 1.4TB, 테이블보다 큼)
+SELECT M_TYPE, VENDOR, MATERIAL , GRADE, TYPE, COUNT(*) AS cnt
+FROM MIG_MAT_INSP_INFO
+GROUP BY M_TYPE, VENDOR, MATERIAL , GRADE, TYPE
+HAVING COUNT(*) > 1;
+ 
 
-4. 환경 파일 (DB 밖에서 세팅해야 하는 것)
-- 서버: dprmatld01, OS 계정 dwmig, ~/migration/{shell,sql,log}, crontab
-- 환경변수: ORACLE_HOME /oracle/19c/oracle, ORACLE_BASE /oracle/19c, NLS_LANG AMERICAN_AMERICA.AL32UTF8
-- tnsnames.ora: YMS_DR 링크용 별칭 MYMSDWS_DR
-- 쉘 DB_CONN: 호스트, 포트, 서비스명(MATLDB)
-- DB 설정: AL32UTF8, 19.25, 타임존 파일 v43, 테이블스페이스 TD_MAT, TX_MAT, TD_APP, USERS, IMSI_TEMP
 
-5. 하지 말 것
-- 전체이관용 SP_MIG2_*, run_full_reload.sh 재실행 금지
+SELECT * FROM MAT_INSP_INFO WHERE MWP_CODE IN ( '0204-009492_001', '0204-009614_001', 'TEST-R23L02_001');
+SELECT * FROM MAT_SPEC_INFO WHERE MWP_CODE = '0204-009492_001';
+SELECT * FROM MAT_SPEC_INFO WHERE VENDOR = 'DUPONT_TEST';
 
-6. 전환 시 리스크
-- 백업~전환 사이 직접 업로드분 유실 가능
-- 백업 방식은 인프라에 확인 (현재 NOARCHIVELOG)
+SELECT * FROM MIG_MAT_INSP_INFO WHERE VENDOR = 'DUPONT_TEST';
+ 
 
-7. 남은 업무
-- 정합성 검증 마무리 후 검증 cron 4줄 삭제
-- 현업 확인 대기: SHIP 70건
-- PARAM_CODE NULL 개발 확인, MWP_CODE 1,571건 보정
-- DB 비밀번호 변경과 DB_CONN 갱신
+
+  SELECT 
+      B.MAT_CODE   	 	AS MATL_CODE
+      , B.MWP_CODE		AS MWP_CODE
+      , A.M_TYPE
+      , A.VENDOR
+      , A.MATERIAL
+      , A.GRADE
+      , A.TYPE
+      , A.LIFETIME
+      , A.INFO_MSG
+      , A.UP_DATE
+      , A.USER_ID
+  FROM MIG_MAT_INSP_INFO A
+      , MAT_SPEC_INFO B
+  WHERE 1 = 1
+  AND A.M_TYPE 	= B.M_TYPE(+)                  
+  AND A.VENDOR 	= B.VENDOR(+)                  
+  AND A.MATERIAL 	= B.MATERIAL(+)                  
+  AND A.GRADE 	= B.GRADE(+)                  
+  AND A.TYPE 		= B.TYPE(+) 
+  AND A.VENDOR = 'DUPONT_TEST'
+  ;
