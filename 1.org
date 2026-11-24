@@ -1,210 +1,567 @@
-step_no: "11-1"
-step_name: "WARNING_HIST_INSERT"
-source_db: "dbaas"
-target_db: "dbaas"
-source_table: "MIG_MAT_WARNING_HIST"
-target_table: "MAT_WARNING_HIST"
-exec_type: "FULL"
-result_type: "COUNT"    # 검증 로직 없음 (성공=PASS, 건수 비교로 판정)
-depends_on: ["01"]
+# (FINAL) YMS → DBaaS 마이그레이션 전체 절차 체크리스트
 
-source_count_sql: |
-  SELECT COUNT(*)
-  FROM MIG_MAT_WARNING_HIST A, MAT_SPEC_INFO B
-  WHERE A.M_TYPE   = B.M_TYPE(+)
-    AND A.VENDOR   = B.VENDOR(+)
-    AND A.MATERIAL = B.MATERIAL(+)
-    AND A.GRADE    = B.GRADE(+)
-    AND A.TYPE     = B.TYPE(+)
-
-# ── 원칙1: INSERT 컬럼 명시 (SELECT 컬럼명/별칭과 동일하게) ────────
-insert_sql: |
-  INSERT INTO MAT_WARNING_HIST (
-      MAT_CODE, MWP_CODE, M_TYPE, VENDOR, MATERIAL, GRADE, TYPE,
-      PARAMETER, LOT_NO, CYLINDER_NO, VALUE, WARNING_TYPE,
-      UPDATE_TIME, WARNING_DESC, PARAM_CODE
-  )
-  SELECT
-      A.MAT_CODE
-    , B.MWP_CODE
-    , A.M_TYPE
-    , A.VENDOR
-    , A.MATERIAL
-    , A.GRADE
-    , A.TYPE
-    , A.PARAMETER
-    , A.LOT_NO
-    , A.CYLINDER_NO
-    , A.VALUE
-    , A.WARNING_TYPE
-    , A.UPDATE_TIME
-    , A.WARNING_DESC
-    , '' AS PARAM_CODE
-  FROM MIG_MAT_WARNING_HIST A
-     , MAT_SPEC_INFO B
-  WHERE A.M_TYPE   = B.M_TYPE(+)
-    AND A.VENDOR   = B.VENDOR(+)
-    AND A.MATERIAL = B.MATERIAL(+)
-    AND A.GRADE    = B.GRADE(+)
-    AND A.TYPE     = B.TYPE(+)
+작업시나리오
+http://edm2.sec.samsung.net/cc/link/verLink/179385085979704420/1
 
 
--- #### gap 스크립트 ####
+> 작성일: 2026년 11월 08일
+> 담당: DA 담당 [이름]
 
-step_no: "11-1"
-step_name: "WARNING_HIST_INSERT"
-source_db: "dbaas"
-target_db: "dbaas"
-source_table: "MIG_MAT_WARNING_HIST"
-target_table: "MAT_WARNING_HIST"
-exec_type: "FULL"
-result_type: "COUNT"    # GAP: source_count_sql에도 동일 NOT EXISTS를 걸어 건수 비교로 판정
+YMS DR DB → DBaaS DB 전체 데이터 이관 (10/26 전체이관 방식과 다른 변경 점 정리)
 
-# ── [GAP 변경 4] (2026-10-23 최종 점검) NOT EXISTS / 잔여건수 비교의 GRADE·TYPE를 NULL-안전(NVL)로 변경 ──
-# Oracle에서 NULL = NULL 은 참이 아니라서, GRADE 또는 TYPE이 NULL인 행은 가드(NOT EXISTS)가 항상 "없음"으로 판정된다.
-#   → (1) 이미 들어간 행이 갭 때마다 다시 INSERT(중복 적재) (2) 잔여건수가 0이 안 되어 항상 FAIL.
-# 두 값이 NULL인 행이 없으면 결과는 이전과 동일하다(무해). B(+) 조인(MWP_CODE 보강)은 원래대로 두었다 — NULL 행의 코드는 Step21이 보강한다.
-# [참고 2026-11-01] 이 아래 주석 중 "5대 속성 그룹 단위 NOT EXISTS" 설명은 이전 방식입니다. 현재 source_count_sql/insert_sql 은 파일 하단 [GAP 변경 5] 의 행 단위 비교(MIG 기준 일치)로 대체되었습니다.
+### 현업 공유사항 
+[김우규] 2026-11-04 08:12
+[중요 공유 사항]
+ 1. 이슈 현황 
+     . 5년이내 데이터만을 Migration해서 가져오기로 계획되었던 
+       소재 수입검사 데이터(MAT_SHIPMENT, MAT_MATERIAL_UNIT, MAT_VALUE) 외에 
+       다른 테이블(소재 표준, 실린더 정보..등)들까지 5년이내만으로 잘못 Migration 되어
+      1) 소재표준체계 개선을 위해 신규 생성된 MWP_CODE, PARAM CODE 컬럼을 포함한
+         수입검사, 소재표준 테이블들 5년이전 MWP_CODE, PARAM CODE가 NULL인 상태
+         (5년 이내 데이터들은 정상 소급 반영됨)
+      2) 연동된 OMS의 소재표준도 동일하게 5년 이전 데이터들 MWP_CODE NULL인 상태
+      3) 기준정보성 테이블들(MAT_CYLINDER_MNGT등) 5년이전 데이터들 없어 
+          해당 실린더 포함한 수입검사 안되는 상태.
+  2. 대책
+      1) 소재 수입검사 데이터(MAT_SHIPMENT, MAT_MATERIAL_UNIT, MAT_VALUE) 외에 
+          잘못가져오거나 업데이트된 테이블(소재 표준, 실린더)들 모두 재 작업 - 11/8 (일)
+          (현 데이터 모두 삭제후 11/8 기준 다시 Migration)
+      2) 수입검사(MAT_SHIPMENT/MATERIAL_UNIT/VALUE)의 MWP_CODE, PARAM CODE
+          위 1) 반영 기준으로 모두 재 업데이트 - 11/8 (일)
+       3) 11/2 DBaaS로 들어온 데이터 모두 삭제 후 현 운영 YMS DB 수입검사 DB 기준으로 
+           11/2 ~ 11/8 수입검사 데이터 DBaaS로 Migration 예정 - 11/8 (일)
+       4)  MWP(운영) 11/8 일요일 오후 Down후 위 작업 후 11/9(월) 오전 재 Open 예정
+	   
+	   
+[김우규] 2026-11-04 08:15
+또다른 중요 전달사항 
+ - 현재 기존 하기로한 검증 은  11/8(월)까지 계속 합니다.
+    신규 기능, 변경된 수입검사 로직 이상여부, 각 배치들 수행시간, 부하여부도 계속 검증해야 하기에
+ - 위 상황을 염두해 두고 검증작업을 계속해 주세요
+ - 김찬중님은 매일 09시 하루전 수입검사 데이터 쫒아가는것도 계속 수행해 주세요.	   
 
-depends_on: ["01"]
 
-# ── [GAP 변경] 5대 속성(M_TYPE, VENDOR, MATERIAL, GRADE, TYPE) 기준으로 아직
-#   타겟에 반영되지 않은 "그룹"의 소스 행만 카운트. insert_sql과 동일한 조건이라
-#   source_count == inserted_count 비교만으로 PASS/FAIL 판정 가능 (gap_check_sql 불필요).
-source_count_sql: |
-  SELECT COUNT(*) FROM (
-    SELECT SRC, RID FROM (
-          SELECT SRC, RID, COUNT(*) OVER (PARTITION BY K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, RN) AS CNT
-          FROM (
-              SELECT 'M' AS SRC, A.ROWID AS RID, A.M_TYPE AS K0, A.VENDOR AS K1, A.MATERIAL AS K2, A.GRADE AS K3, A.TYPE AS K4, A.PARAMETER AS K5, A.LOT_NO AS K6, A.CYLINDER_NO AS K7, A.VALUE AS K8, A.WARNING_TYPE AS K9, A.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.PARAMETER, A.LOT_NO, A.CYLINDER_NO, A.VALUE, A.WARNING_TYPE, A.UPDATE_TIME, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) ORDER BY A.ROWID) AS RN
-              FROM MIG_MAT_WARNING_HIST A
-              UNION ALL
-              SELECT 'T', T.ROWID, T.M_TYPE AS K0, T.VENDOR AS K1, T.MATERIAL AS K2, T.GRADE AS K3, T.TYPE AS K4, T.PARAMETER AS K5, T.LOT_NO AS K6, T.CYLINDER_NO AS K7, T.VALUE AS K8, T.WARNING_TYPE AS K9, T.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY T.M_TYPE, T.VENDOR, T.MATERIAL, T.GRADE, T.TYPE, T.PARAMETER, T.LOT_NO, T.CYLINDER_NO, T.VALUE, T.WARNING_TYPE, T.UPDATE_TIME, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) ORDER BY T.ROWID) AS RN
-              FROM MAT_WARNING_HIST T
-          )
-    ) WHERE CNT = 1
-  ) WHERE SRC = 'M'
 
-# ── 원칙1: INSERT 컬럼 명시 (SELECT 컬럼명/별칭과 동일하게) ────────
-# [GAP 변경] WHERE 절에 5대 속성(M_TYPE, VENDOR, MATERIAL, GRADE, TYPE) 기준
-#   NOT EXISTS 가드 추가 — source_count_sql과 동일한 조건으로 재실행 시 중복 INSERT 방지
-# ── [GAP 변경 3] (2026-10-13 전체 재검토) MAT_SPEC_INFO 조인 중복 방지 ─────────────
-# 갭 이관에서는 같은 5대 속성(M_TYPE,VENDOR,MATERIAL,GRADE,TYPE)에 SPEC_ID가 다른 행이
-# 2건 이상 생길 수 있다(개정으로 신규 SPEC_ID 유입, 또는 같은 배치에 SPEC_ID 여러 개).
-# 기존처럼 MAT_SPEC_INFO를 그대로 조인하면 MIG 행이 건수만큼 복제되어
-# (SHIP_ID 등) PK/UK 위반 또는 중복 적재가 된다.
-# → 5대 속성당 1건(코드가 부여된 행 우선, 그다음 SPEC_ID 최대)만 조인하도록 인라인 뷰로 교체.
-#   B/I는 MWP_CODE/MAT_CODE 보강용이므로 어느 행이어도 값은 같다(Step01 갭에서 같은 조합은 코드 승계).
-insert_sql: |
-  INSERT INTO MAT_WARNING_HIST (
-      MAT_CODE, MWP_CODE, M_TYPE, VENDOR, MATERIAL, GRADE, TYPE,
-      PARAMETER, LOT_NO, CYLINDER_NO, VALUE, WARNING_TYPE,
-      UPDATE_TIME, WARNING_DESC, PARAM_CODE
-  )
-  SELECT
-      B.MAT_CODE
-    , B.MWP_CODE
-    , A.M_TYPE
-    , A.VENDOR
-    , A.MATERIAL
-    , A.GRADE
-    , A.TYPE
-    , A.PARAMETER
-    , A.LOT_NO
-    , A.CYLINDER_NO
-    , A.VALUE
-    , A.WARNING_TYPE
-    , A.UPDATE_TIME
-    , A.WARNING_DESC
-    , '' AS PARAM_CODE
-  FROM MIG_MAT_WARNING_HIST A
-     , (SELECT S.*
-       FROM (SELECT X.*,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY X.M_TYPE, X.VENDOR, X.MATERIAL, X.GRADE, X.TYPE
-                        ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                 X.SPEC_ID DESC) AS RN_GAP
-               FROM MAT_SPEC_INFO X) S
-      WHERE S.RN_GAP = 1) B
-  WHERE A.M_TYPE   = B.M_TYPE(+)
-    AND A.VENDOR   = B.VENDOR(+)
-    AND A.MATERIAL = B.MATERIAL(+)
-    AND A.GRADE    = B.GRADE(+)
-    AND A.TYPE     = B.TYPE(+)
-  AND A.ROWID IN (
-      SELECT RID FROM (
-          SELECT SRC, RID FROM (
-                SELECT SRC, RID, COUNT(*) OVER (PARTITION BY K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, RN) AS CNT
-                FROM (
-                    SELECT 'M' AS SRC, A.ROWID AS RID, A.M_TYPE AS K0, A.VENDOR AS K1, A.MATERIAL AS K2, A.GRADE AS K3, A.TYPE AS K4, A.PARAMETER AS K5, A.LOT_NO AS K6, A.CYLINDER_NO AS K7, A.VALUE AS K8, A.WARNING_TYPE AS K9, A.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) AS K11,
-                           ROW_NUMBER() OVER (PARTITION BY A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.PARAMETER, A.LOT_NO, A.CYLINDER_NO, A.VALUE, A.WARNING_TYPE, A.UPDATE_TIME, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) ORDER BY A.ROWID) AS RN
-                    FROM MIG_MAT_WARNING_HIST A
-                    UNION ALL
-                    SELECT 'T', T.ROWID, T.M_TYPE AS K0, T.VENDOR AS K1, T.MATERIAL AS K2, T.GRADE AS K3, T.TYPE AS K4, T.PARAMETER AS K5, T.LOT_NO AS K6, T.CYLINDER_NO AS K7, T.VALUE AS K8, T.WARNING_TYPE AS K9, T.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) AS K11,
-                           ROW_NUMBER() OVER (PARTITION BY T.M_TYPE, T.VENDOR, T.MATERIAL, T.GRADE, T.TYPE, T.PARAMETER, T.LOT_NO, T.CYLINDER_NO, T.VALUE, T.WARNING_TYPE, T.UPDATE_TIME, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) ORDER BY T.ROWID) AS RN
-                    FROM MAT_WARNING_HIST T
-                )
-          ) WHERE CNT = 1
-      ) WHERE SRC = 'M'
-  )
+## YMS DR DB 이관 범위
+1. 수입검사 외 테이블 전체 이관대상
+2. 인수인계_김찬중\전체이관 (11월 8일 일요일)\DBLINK
+- 날짜로 지정된 테이블은 모두 FULL 모드로 변경한다.
+- MAT_SPEC_DETAIL_LOG 같은 대용량 같은 경우 청크방식 유지 (건수 누실 불가)
+- 스크립트 실행 결과로 수입검사 테이블외 나머지 테이블은 전체 데이터를 반드시 이관
 
-# ── [GAP 변경 5] (2026-11-01) MIG 기준 일치: 행 단위 INSERT + 삭제 반영 ─────────────────────────
-# 요구사항: MIG 테이블과 이관 테이블의 건수·내용이 같아야 한다 (DR 기준).
-# 기존 5대 속성 "그룹 단위" NOT EXISTS 는 이미 존재하는 그룹의 신규 행을 못 넣고 삭제도 못 지우므로,
-# 행 단위 비교로 변경. 비교 키 = MIG 원본 컬럼 전체(아래 목록, 동일 행이 여러 건이면 순번 RN으로 구분).
-# 타겟에서 나중에 채워지는 컬럼(MWP_CODE, PARAM_CODE 등)은 비교 키에서 제외 → 기존 행의 코드는 그대로 유지.
-# 비교 키(원본 컬럼): M_TYPE, VENDOR, MATERIAL, GRADE, TYPE, PARAMETER, LOT_NO, CYLINDER_NO, VALUE, WARNING_TYPE, UPDATE_TIME, WARNING_DESC
-# 긴 텍스트는 DBMS_LOB.SUBSTR(컬럼,4000,1) 로 비교 (CLOB/VARCHAR2 모두 가능).
-# ⚠️ 실행 전 MAT_WARNING_HIST 백업 필수. 삭제 건수가 타겟 전체의 delete_max_ratio 를 넘으면 삭제 없이 중단.
-# ⚠️ 새로 INSERT 된 행은 PARAM_CODE/MWP_CODE 가 비어 있으므로 이후 Step 22(PARAM_CODE), Step 21(MWP_CODE 보강)을 다시 실행할 것.
-delete_max_ratio: 0.2
-delete_count_sql: |
-  SELECT COUNT(*) FROM (
-    SELECT SRC, RID FROM (
-          SELECT SRC, RID, COUNT(*) OVER (PARTITION BY K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, RN) AS CNT
-          FROM (
-              SELECT 'M' AS SRC, A.ROWID AS RID, A.M_TYPE AS K0, A.VENDOR AS K1, A.MATERIAL AS K2, A.GRADE AS K3, A.TYPE AS K4, A.PARAMETER AS K5, A.LOT_NO AS K6, A.CYLINDER_NO AS K7, A.VALUE AS K8, A.WARNING_TYPE AS K9, A.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.PARAMETER, A.LOT_NO, A.CYLINDER_NO, A.VALUE, A.WARNING_TYPE, A.UPDATE_TIME, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) ORDER BY A.ROWID) AS RN
-              FROM MIG_MAT_WARNING_HIST A
-              UNION ALL
-              SELECT 'T', T.ROWID, T.M_TYPE AS K0, T.VENDOR AS K1, T.MATERIAL AS K2, T.GRADE AS K3, T.TYPE AS K4, T.PARAMETER AS K5, T.LOT_NO AS K6, T.CYLINDER_NO AS K7, T.VALUE AS K8, T.WARNING_TYPE AS K9, T.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY T.M_TYPE, T.VENDOR, T.MATERIAL, T.GRADE, T.TYPE, T.PARAMETER, T.LOT_NO, T.CYLINDER_NO, T.VALUE, T.WARNING_TYPE, T.UPDATE_TIME, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) ORDER BY T.ROWID) AS RN
-              FROM MAT_WARNING_HIST T
-          )
-    ) WHERE CNT = 1
-  ) WHERE SRC = 'T'
-delete_sql: |
-  DELETE FROM MAT_WARNING_HIST T
-  WHERE T.ROWID IN (
-      SELECT RID FROM (
-          SELECT SRC, RID FROM (
-                SELECT SRC, RID, COUNT(*) OVER (PARTITION BY K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, RN) AS CNT
-                FROM (
-                    SELECT 'M' AS SRC, A.ROWID AS RID, A.M_TYPE AS K0, A.VENDOR AS K1, A.MATERIAL AS K2, A.GRADE AS K3, A.TYPE AS K4, A.PARAMETER AS K5, A.LOT_NO AS K6, A.CYLINDER_NO AS K7, A.VALUE AS K8, A.WARNING_TYPE AS K9, A.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) AS K11,
-                           ROW_NUMBER() OVER (PARTITION BY A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.PARAMETER, A.LOT_NO, A.CYLINDER_NO, A.VALUE, A.WARNING_TYPE, A.UPDATE_TIME, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) ORDER BY A.ROWID) AS RN
-                    FROM MIG_MAT_WARNING_HIST A
-                    UNION ALL
-                    SELECT 'T', T.ROWID, T.M_TYPE AS K0, T.VENDOR AS K1, T.MATERIAL AS K2, T.GRADE AS K3, T.TYPE AS K4, T.PARAMETER AS K5, T.LOT_NO AS K6, T.CYLINDER_NO AS K7, T.VALUE AS K8, T.WARNING_TYPE AS K9, T.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) AS K11,
-                           ROW_NUMBER() OVER (PARTITION BY T.M_TYPE, T.VENDOR, T.MATERIAL, T.GRADE, T.TYPE, T.PARAMETER, T.LOT_NO, T.CYLINDER_NO, T.VALUE, T.WARNING_TYPE, T.UPDATE_TIME, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) ORDER BY T.ROWID) AS RN
-                    FROM MAT_WARNING_HIST T
-                )
-          ) WHERE CNT = 1
-      ) WHERE SRC = 'T'
-  )
-gap_check_sql: |
-  SELECT COUNT(*) FROM (
-    SELECT SRC, RID FROM (
-          SELECT SRC, RID, COUNT(*) OVER (PARTITION BY K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, RN) AS CNT
-          FROM (
-              SELECT 'M' AS SRC, A.ROWID AS RID, A.M_TYPE AS K0, A.VENDOR AS K1, A.MATERIAL AS K2, A.GRADE AS K3, A.TYPE AS K4, A.PARAMETER AS K5, A.LOT_NO AS K6, A.CYLINDER_NO AS K7, A.VALUE AS K8, A.WARNING_TYPE AS K9, A.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.PARAMETER, A.LOT_NO, A.CYLINDER_NO, A.VALUE, A.WARNING_TYPE, A.UPDATE_TIME, DBMS_LOB.SUBSTR(A.WARNING_DESC, 4000, 1) ORDER BY A.ROWID) AS RN
-              FROM MIG_MAT_WARNING_HIST A
-              UNION ALL
-              SELECT 'T', T.ROWID, T.M_TYPE AS K0, T.VENDOR AS K1, T.MATERIAL AS K2, T.GRADE AS K3, T.TYPE AS K4, T.PARAMETER AS K5, T.LOT_NO AS K6, T.CYLINDER_NO AS K7, T.VALUE AS K8, T.WARNING_TYPE AS K9, T.UPDATE_TIME AS K10, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) AS K11,
-                     ROW_NUMBER() OVER (PARTITION BY T.M_TYPE, T.VENDOR, T.MATERIAL, T.GRADE, T.TYPE, T.PARAMETER, T.LOT_NO, T.CYLINDER_NO, T.VALUE, T.WARNING_TYPE, T.UPDATE_TIME, DBMS_LOB.SUBSTR(T.WARNING_DESC, 4000, 1) ORDER BY T.ROWID) AS RN
-              FROM MAT_WARNING_HIST T
-          )
-    ) WHERE CNT = 1
-  )
+2. 수입검사 테이블 이관 방법
+- 이관기간 : 11월2일 ~ 11월 08일
+- 이관테이블 : MAT_SHIPMENT, MAT_MATERIAL_UNIT, MAT_VALUE 
+
+3. MAT_SHIPMENT => MWP_CODE 업데이트 (2번 이관 완료 후 진행)
+- MAT_SPEC_INFO MWP_CODE 기준으로 재채번 하는 업데이트 쿼리 실행 파일 필요
+- 인수인계_김찬중\전체이관 (11월 8일 일요일)\MAT_SHIPMENT.MWP_CODE 업데이트.sql
+
+4. MAT_VALUE -> PARAM_CODE 업데이트
+- 인수인계_김찬중\전체이관 (11월 8일 일요일)\MAT_VALUE PARAM_CODE 업데이트 쿼리.sql
+- SqlDeveloper에서 창 5개를 연도별로 각각 병행 실행 (대략 2시간)
+ 
+
+## 이관 작업 일정	
+11월 8일(일)
+	- 09:00 : MWP, OMS 시스템 ShutDown
+	- 09:00 ~ 10:00 : MWP 운영 DB → MWP 개발 DB 복제 (송효태님)
+	- 09:00 ~ 11:00 : DB Link DR DB → DBaaS MIG_xxx (수입검사 테이블 제외) (김찬중)
+	- 11:00 ~ 11:30 : DB Link DR DB → DBaaS MIG_xxx 이관 검증 (개발팀)
+	- 11:30 ~ 13:00 : DBaaS DB TO-BE 테이블 이관 (김찬중)		
+	- 13:00 ~ 14:00 : DBaaS DB TO-BE 테이블 이관 검증 (개발팀)
+	- 14:00 ~ 15:00 : MWP 운영 반영 SQL 추출 및 운영팀 전달 (김찬중 → 송효태님)
+	- 15:00 ~ 17:00 : DB Link DR DB 수입검사 테이블 이관 시작 (11/2~11/08) (김찬중)
+	- 15:00 ~ 17:00 : MAT_VALUE.PARAM_CODE 업데이트 (김찬중)
+	- 15:00 ~ 17:00 : MAT_SHIPMENT.MWP_CODE 업데이트 (김찬중)
+	- 16:00 ~ 17:00 : 통걔정보 갱신 (김찬중)
+	- 17:00 ~ 18:00 : 수입검사 테이블 이관 검증 (개발팀)
+	
+11얼 9일(월)	
+	- 09:00 ~ 10:00 : MWP 운영 SQL 반영
+	- 10:00 : 시스템 오픈
+	
+---
+
+
+
+## 1단계: MWP 개발 DB - 운영 DB 현행화 
+	전체 데이터 (* 운영팀 진행) 	
+	
+-- 현행화 후 운영 테이블 전체 백업	
+CREATE TABLE BK_REAL_MATL_MWP_CODE_MST_20261108    AS SELECT * FROM MATL_MWP_CODE_MST;
+CREATE TABLE BK_REAL_MATL_MAIN_SPEC_HIST_20261108  AS SELECT * FROM MATL_MAIN_SPEC_HIST;
+CREATE TABLE BK_REAL_WP_MATL_SUPLR_CTRL_20261108   AS SELECT * FROM WP_MATL_SUPLR_CTRL;
+CREATE TABLE BK_REAL_WP_MATL_MAIN_SUB_CRITR_20261108 AS SELECT * FROM WP_MATL_MAIN_SUB_CRITR;
+CREATE TABLE BK_REAL_WP_MATL_MAIN_SPEC_20261108    AS SELECT * FROM WP_MATL_MAIN_SPEC;
+CREATE TABLE BK_REAL_MATL_OCAP_JUDGE_HIST_20261108    AS SELECT * FROM MATL_OCAP_JUDGE_HIST;	
+
+SELECT 'BK_REAL_MST'  T, COUNT(*) C FROM BK_REAL_MATL_MWP_CODE_MST_20261108
+UNION ALL SELECT 'BK_REAL_HIST', COUNT(*) FROM BK_REAL_MATL_MAIN_SPEC_HIST_20261108
+UNION ALL SELECT 'BK_REAL_SUPLR', COUNT(*) FROM BK_REAL_WP_MATL_SUPLR_CTRL_20261108
+UNION ALL SELECT 'BK_REAL_CRITR', COUNT(*) FROM BK_REAL_WP_MATL_MAIN_SUB_CRITR_20261108
+UNION ALL SELECT 'BK_REAL_SPEC',  COUNT(*) FROM BK_REAL_WP_MATL_MAIN_SPEC_20261108
+UNION ALL SELECT 'ORIG_SPEC_1027', COUNT(*) FROM BK_WP_MATL_MAIN_SPEC_20261027;
+-- 위 5개는 현행 테이블 건수와 같아야 하고, 마지막은 10/27 최초 백업(4,701,120건)입니다.
+
+-- 초기화 대상 건수 (INIT 반복 횟수 기준)
+SELECT COUNT(*) FROM BK_REAL_WP_MATL_MAIN_SPEC_20261108
+ WHERE PARAM_CODE IS NOT NULL OR OCAP_YN IS NOT NULL OR WARNING_MAIL_YN IS NOT NULL;	
+	
+
+--현행화 이후 ETL_PROCESS 사용 안함 처리 (개발 MWP는 중지)
+UPDATE ETL_PROCESS
+SET USE_YN = 'N'
+--SELECT *
+--FROM ETL_PROCESS
+WHERE TARGET_TABLE_NAME IN (
+    'MATL_IQC_EWMA_RENEWAL_V5'
+    ,'MATL_DAILY_CPK_GRADE_MAKE_V5'
+    ,'MATL_SOLE_MWP_CODE_SYNC_BATCH'
+    ,'MATL_EHS_IF_MISE_OCAP_START_V5'
+    ,'MATL_EHS_IF_OCAP_START_V5'
+    ,'MATL_IQC_DATA_LOAD_WARNING_MAILING'
+    ,'MATL_IQC_FILE_ORA_ERR_WARNING_MAILING'
+    ,'MATL_IQC_MONITORING_WM'
+    ,'MATL_IQC_AUTO_JUDGE_BATCH_SHELFLIFE_MAIL_V5'
+    ,'MATL_IQC_AUTO_JUDGE_BATCH_WARNING_MAIL_V5'
+    ,'MATL_IQC_WARNING_MAIL_CARRIER_WAFER_V5'
+    ,'MATL_IQC_WARNING_MAIL_NON_WAFER_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_MEMC_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_SEH_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_SILTRON_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_SSW_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_SUMCO_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_300_V5'
+    ,'MATL_IQC_WARNING_MAIL_WAFER_V5'
+    ,'MATL_IQC_CYLINDER_V5'
+    ,'MATL_IQC_STATUS_SUM_V5'
+    ,'MATL_IQC_AUTO_JUDGE_NON_WAFER_WARNING_MAIL_BATCH_V5'
+    ,'MATL_IQC_AUTO_JUDGE_WAFER_WARNING_MAIL_BATCH_V5'
+)
+AND ETL_PROCESS_SEG = 'MATL_JSP_CALL';
+
+COMMIT;	
+
+
+	
+---
+
+## 2단계: 1차 이관 전체 테이블 TRUNCATE 및 초기화
+
+### 2-1. MIG_MAT_xxx
+
+# ① small: FULL 모드, 12개 (건수 적은 순 그대로)
+```sql
+TRUNCATE TABLE MIG_MAT_CODE;
+TRUNCATE TABLE MIG_MAT_TRACE_LOG;	
+TRUNCATE TABLE MIG_MAT_DIRECT_DELIVERY_MNGT;	
+TRUNCATE TABLE MIG_MAT_VENDOR_MANAGE;	
+TRUNCATE TABLE MIG_MAT_WMAIL;	
+TRUNCATE TABLE MIG_MAT_WMAIL_NCR;	
+TRUNCATE TABLE MIG_MAT_USERINFO;	
+TRUNCATE TABLE MIG_MAT_WMAIL_VENDOR;	
+TRUNCATE TABLE MIG_MAT_INSP_INFO;	
+TRUNCATE TABLE MIG_MAT_SPEC_INFO;	
+TRUNCATE TABLE MIG_MAT_ITEM;	
+TRUNCATE TABLE MIG_MAT_SPEC_DETAIL;	
+COMMIT;
+
+SELECT COUNT(*) FROM MIG_MAT_CODE;
+SELECT COUNT(*) FROM MIG_MAT_TRACE_LOG;	
+SELECT COUNT(*) FROM MIG_MAT_DIRECT_DELIVERY_MNGT;	
+SELECT COUNT(*) FROM MIG_MAT_VENDOR_MANAGE;	
+SELECT COUNT(*) FROM MIG_MAT_WMAIL;	
+SELECT COUNT(*) FROM MIG_MAT_WMAIL_NCR;	
+SELECT COUNT(*) FROM MIG_MAT_USERINFO;	
+SELECT COUNT(*) FROM MIG_MAT_WMAIL_VENDOR;	
+SELECT COUNT(*) FROM MIG_MAT_INSP_INFO;	
+SELECT COUNT(*) FROM MIG_MAT_SPEC_INFO;	
+SELECT COUNT(*) FROM MIG_MAT_ITEM;	
+SELECT COUNT(*) FROM MIG_MAT_SPEC_DETAIL;	
+```
+
+# ② medium: DATE 모드, 9개 (2021~2026 통짜 1회)
+```sql
+TRUNCATE TABLE MIG_MAT_CYLINDER_MNGT;	
+TRUNCATE TABLE MIG_MAT_CYLINDER_MNGT_HIST;	
+TRUNCATE TABLE MIG_MATL_EXPIRE_MAIL_HIST;
+TRUNCATE TABLE MIG_MAT_FLOAD_LOG;	
+TRUNCATE TABLE MIG_MATL_CPK_GRADE_SUM;	
+TRUNCATE TABLE MIG_MAT_OCAP_HIST;	
+TRUNCATE TABLE MIG_MAT_WARNING_HIST;	
+TRUNCATE TABLE MIG_MAT_WP_DAILY_SUM;	
+TRUNCATE TABLE MIG_MAT_WP_PRODCT_DAILY;	
+COMMIT;
+
+SELECT COUNT(*) FROM MIG_MAT_CYLINDER_MNGT;	
+SELECT COUNT(*) FROM MIG_MAT_CYLINDER_MNGT_HIST;	
+SELECT COUNT(*) FROM MIG_MATL_EXPIRE_MAIL_HIST;
+SELECT COUNT(*) FROM MIG_MAT_FLOAD_LOG;	
+SELECT COUNT(*) FROM MIG_MATL_CPK_GRADE_SUM;	
+SELECT COUNT(*) FROM MIG_MAT_OCAP_HIST;	
+SELECT COUNT(*) FROM MIG_MAT_WARNING_HIST;	
+SELECT COUNT(*) FROM MIG_MAT_WP_DAILY_SUM;	
+SELECT COUNT(*) FROM MIG_MAT_WP_PRODCT_DAILY;	
+```
+
+# ③ large: DATE_CHUNK 모드, 2개 (월 단위 반복)
+```sql
+TRUNCATE TABLE MIG_MAT_SPEC_DETAIL_LOG;	
+COMMIT;
+
+SELECT COUNT(*) FROM MIG_MAT_SPEC_DETAIL_LOG;	
+```
+
+
+
+# 이관 결과 테이블 (상황에 따라 TRUNCATE OR DELETE)
+```sql
+
+CREATE TABLE MIG_DBLINK_DATA_RESULT_BAK_20261108 AS
+SELECT * FROM MIG_DBLINK_DATA_RESULT;
+
+TRUNCATE TABLE MIG_DBLINK_DATA_RESULT;
+TRUNCATE TABLE MIG_EXCLUDED_DATA;
+COMMIT;
+--ROLLBACK;
+
+
+
+```
+
+
+---
+
+## 3단계: YMS DR DB > DBaas DB 이관 (수입검사 테이블 3개 제외)
+
+### 3-1. DBaaS 타깃 환경 준비
+
+인수인계_김찬중\전체이관 (11월 8일 일요일)\DBLINK
+
+
+### 3-2. 이관 순서 (권장)
+
+sens8300!@
+
+-- 결과 테이블 백업
+CREATE TABLE MIG_DBLINK_DATA_RESULT_BAK_20261108 AS
+SELECT * FROM MIG_DBLINK_DATA_RESULT;
+
+TRUNCATE TABLE MIG_DBLINK_DATA_RESULT;
+SELECT * FROM MIG_DBLINK_DATA_RESULT;
+
+
+(1) putty 접속
+```bash
+-- 실행권한 획득
+cd /home/dwmig/migration/shell
+chmod +x run_full_reload.sh
+
+-- 로그 지우기
+cd /home/dwmig/migration/log
+rm *.log
+
+-- 실행 (********* 날짜 주의 **********)
+cd /home/dwmig/migration/shell
+nohup ./run_full_reload.sh MIG_FULL_20261108 2013-01-01 2026-11-09 > /dev/null 2>&1 &
+echo $!
+
+-- 실행 로그 확인
+tail -f /home/dwmig/migration/log/MIG_FULL_20261108_generic_*.log
+
+-- 지금 실행중인 프로세스가 없는지 확인 (아무것도 안 나오면 프로스세 종료 됨)
+ps -ef | grep run_full_reload | grep -v grep
+
+```
+
+(2) 전체 진행 상황
+```sql
+SELECT * 
+FROM MATL_RPT.MIG_DBLINK_DATA_RESULT
+WHERE RUN_ID LIKE 'MIG_FULL_20261108%'
+ORDER BY START_TIME;
+
+
+SELECT SOURCE_TABLE, TARGET_TABLE, MIG_RESULT, TARGET_COUNT, DURATION_SEC, PERIOD_KEY, START_TIME, END_TIME, SUBSTR(RESULT_MESSAGE, 1, 200) AS MSG
+  FROM MATL_RPT.MIG_DBLINK_DATA_RESULT
+ WHERE RUN_ID = 'MIG_FULL_20261108'
+ AND SOURCE_TABLE = 'MAT_SPEC_DETAIL_LOG'
+ ORDER BY START_TIME;
+
+
+SELECT SOURCE_TABLE, MIG_RESULT, COUNT(*) AS 배치수, SUM(TARGET_COUNT) AS 건수
+FROM MATL_RPT.MIG_DBLINK_DATA_RESULT
+WHERE RUN_ID LIKE 'MIG_FULL_20261108%'
+GROUP BY SOURCE_TABLE, MIG_RESULT
+ORDER BY SOURCE_TABLE;
+
+
+*** #### (중요) dr db 차이나는 테이블 11/9일(월) 오전 8시에 다시 한번가져와서 차이건수 0으로 처리할것 !!!!!
+
+
+---
+
+## 4단계: TO-BE 테이블 이관 (데이터 적재)
+
+
+# 4-1. 1:1 매핑 테이블 이관대상
+
+인수인계_김찬중\04_DBaaS Cloud 이관 (TO-BE)\Step1. 1대1 매핑 테이블 이관
+
+
+-- ============================================================
+-- ※ 재실행 시 TRUNCATE (중복 방지 — 필요 시만 사용)
+-- ============================================================
+TRUNCATE TABLE MAT_CODE;
+TRUNCATE TABLE MAT_TRACE_LOG;
+TRUNCATE TABLE MAT_WMAIL;
+TRUNCATE TABLE MAT_WMAIL_NCR;
+TRUNCATE TABLE MAT_USERINFO;
+TRUNCATE TABLE MAT_WMAIL_VENDOR;
+TRUNCATE TABLE MAT_ITEM;
+TRUNCATE TABLE MAT_FLOAD_LOG;
+TRUNCATE TABLE MAT_OCAP_HIST;
+TRUNCATE TABLE MATL_CPK_GRADE_SUM;
+TRUNCATE TABLE MAT_WP_DAILY_SUM;
+TRUNCATE TABLE MAT_WP_PRODCT_DAILY;
+TRUNCATE TABLE MAT_VENDOR_MANAGE;
+
+CREATE TABLE MIG2_DATA_RESULT_BAK_20261108 AS
+SELECT * FROM MIG2_DATA_RESULT;
+
+SELECT * FROM MIG2_DATA_RESULT_BAK_20261108;
+
+TRUNCATE TABLE MIG2_DATA_RESULT;
+SELECT * FROM MIG2_DATA_RESULT;
+
+
+-- ============================================================
+-- [옵션 A] 전체 일괄 실행
+--   Small → Medium 순서로 실행 (건수 적은 것부터 검증)
+--   하나라도 EXCEPTION 발생 시 해당 프로시저만 중단, 나머지 계속 진행하려면
+--   아래 블록 대신 [옵션 B] 개별 실행 사용
+-- ============================================================
+BEGIN
+    DBMS_OUTPUT.ENABLE(1000000);
+
+    -- Small (1:1)
+    MATL_RPT.SP_MIG2_MAT_CODE;
+    MATL_RPT.SP_MIG2_MAT_TRACE_LOG;    
+    MATL_RPT.SP_MIG2_MAT_WMAIL;
+    MATL_RPT.SP_MIG2_MAT_WMAIL_NCR;
+    MATL_RPT.SP_MIG2_MAT_USERINFO;
+    MATL_RPT.SP_MIG2_MAT_WMAIL_VENDOR;
+    MATL_RPT.SP_MIG2_MAT_ITEM;    
+	MATL_RPT.SP_MIG2_MAT_VENDOR_MANAGE;
+
+    -- Medium (날짜 루프)    
+    MATL_RPT.SP_MIG2_MAT_FLOAD_LOG;
+    MATL_RPT.SP_MIG2_MAT_OCAP_HIST;
+    MATL_RPT.SP_MIG2_MATL_CPK_GRADE_SUM;
+    MATL_RPT.SP_MIG2_MAT_WP_DAILY_SUM;
+    MATL_RPT.SP_MIG2_MAT_WP_PRODCT_DAILY;
+
+    DBMS_OUTPUT.PUT_LINE('=== Step1 전체 완료 ===');
+END;
+/
+
+
+-- ============================================================
+-- 결과 조회 1 — 전체 요약
+-- ============================================================
+SELECT
+    TARGET_TABLE,
+    SOURCE_COUNT,
+    TARGET_COUNT,
+    DIFF_COUNT,
+    MIG_RESULT,
+    ROUND(ELAPSED_SEC, 1)                       AS ELAPSED_SEC,
+    TO_CHAR(START_TIME, 'MM-DD HH24:MI:SS')     AS START_TIME,
+    TO_CHAR(END_TIME,   'MM-DD HH24:MI:SS')     AS END_TIME
+FROM   MATL_RPT.MIG2_DATA_RESULT
+WHERE  MIG_PHASE = 'PHASE2'
+ORDER  BY START_TIME;
+
+
+-- ============================================================
+-- 결과 조회 2 — PASS/FAIL/SKIP 집계
+-- ============================================================
+SELECT
+    MIG_RESULT,
+    COUNT(*)           AS table_cnt,
+    SUM(SOURCE_COUNT)  AS total_src,
+    SUM(TARGET_COUNT)  AS total_tgt,
+    SUM(DIFF_COUNT)    AS total_diff
+FROM   MATL_RPT.MIG2_DATA_RESULT
+WHERE  MIG_PHASE = 'PHASE2'
+GROUP  BY MIG_RESULT
+ORDER  BY MIG_RESULT;
+
+
+
+-- ============================================================
+-- [CHECK] TO-BE 테이블 현재 건수 확인
+-- ============================================================
+SELECT 'MAT_CODE'                  AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_CODE                  UNION ALL
+SELECT 'MAT_TRACE_LOG'             AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_TRACE_LOG             UNION ALL
+SELECT 'MAT_WMAIL'                 AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_WMAIL                 UNION ALL
+SELECT 'MAT_WMAIL_NCR'             AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_WMAIL_NCR             UNION ALL
+SELECT 'MAT_USERINFO'              AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_USERINFO              UNION ALL
+SELECT 'MAT_WMAIL_VENDOR'          AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_WMAIL_VENDOR          UNION ALL
+SELECT 'MAT_ITEM'                  AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_ITEM                  UNION ALL
+SELECT 'MAT_FLOAD_LOG'             AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_FLOAD_LOG             UNION ALL
+SELECT 'MAT_OCAP_HIST'             AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_OCAP_HIST             UNION ALL
+SELECT 'MATL_CPK_GRADE_SUM'        AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MATL_CPK_GRADE_SUM        UNION ALL
+SELECT 'MAT_WP_DAILY_SUM'          AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_WP_DAILY_SUM          UNION ALL
+SELECT 'MAT_WP_PRODCT_DAILY'       AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_WP_PRODCT_DAILY	   UNION ALL
+SELECT 'MAT_VENDOR_MANAGE'         AS tbl, COUNT(*) AS cnt FROM MATL_RPT.MAT_VENDOR_MANAGE
+ORDER BY tbl;
+-- 기대값: 모든 테이블 cnt = 0
+
+
+-- ============================================================
+-- [CHECK 3] 소스(MIG_xxx) 건수 확인
+-- ============================================================
+SELECT 'MIG_MAT_CODE'                  AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_CODE                  UNION ALL
+SELECT 'MIG_MAT_TRACE_LOG'             AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_TRACE_LOG             UNION ALL
+SELECT 'MIG_MAT_WMAIL'                 AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_WMAIL                 UNION ALL
+SELECT 'MIG_MAT_WMAIL_NCR'             AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_WMAIL_NCR             UNION ALL
+SELECT 'MIG_MAT_USERINFO'              AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_USERINFO              UNION ALL
+SELECT 'MIG_MAT_WMAIL_VENDOR'          AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_WMAIL_VENDOR          UNION ALL
+SELECT 'MIG_MAT_ITEM'                  AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_ITEM                  UNION ALL
+SELECT 'MIG_MAT_FLOAD_LOG'             AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_FLOAD_LOG             UNION ALL
+SELECT 'MIG_MAT_OCAP_HIST'             AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_OCAP_HIST             UNION ALL
+SELECT 'MIG_MATL_CPK_GRADE_SUM'        AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MATL_CPK_GRADE_SUM        UNION ALL
+SELECT 'MIG_MAT_WP_DAILY_SUM'          AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_WP_DAILY_SUM          UNION ALL
+SELECT 'MIG_MAT_WP_PRODCT_DAILY'       AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_WP_PRODCT_DAILY	   UNION ALL
+SELECT 'MIG_MAT_VENDOR_MANAGE'         AS src_tbl, COUNT(*) AS src_cnt FROM MATL_RPT.MIG_MAT_VENDOR_MANAGE
+ORDER BY src_tbl;
+
+
+-- ============================================================
+-- [CHECK 4] TO-BE 테이블 인덱스 상태 확인
+--   VALID → 이관 전 UNUSABLE 처리 권장 (성능)
+--   이관 완료 후 REBUILD
+-- ============================================================
+SELECT table_name, index_name, status
+FROM   user_indexes
+WHERE  table_name IN (
+           'MAT_CODE','MAT_TRACE_LOG','MAT_WMAIL','MAT_WMAIL_NCR','MAT_USERINFO',
+		   'MAT_WMAIL_VENDOR','MAT_ITEM','MAT_FLOAD_LOG','MAT_OCAP_HIST',
+           'MATL_CPK_GRADE_SUM','MAT_WP_DAILY_SUM','MAT_WP_PRODCT_DAILY','MAT_VENDOR_MANAGE'
+       )
+ORDER BY table_name, index_name;
+
+
+
+# 4-2. 커스텀 매핑 테이블
+
+CREATE TABLE MIG2_CUSTOM_DATA_RESULT_BAK_20261108 AS
+SELECT * FROM MIG2_CUSTOM_DATA_RESULT;
+
+SELECT * FROM MIG2_CUSTOM_DATA_RESULT_BAK_20261108;
+
+TRUNCATE TABLE MIG2_CUSTOM_DATA_RESULT;
+SELECT * FROM MIG2_CUSTOM_DATA_RESULT;
+
+
+
+CREATE TABLE MAT_VALUE_PARAM_CODE_STG_BAK_20261108 AS
+SELECT * FROM MAT_VALUE_PARAM_CODE_STG;
+
+SELECT * FROM MAT_VALUE_PARAM_CODE_STG_BAK_20261108;
+
+TRUNCATE TABLE MAT_VALUE_PARAM_CODE_STG;
+SELECT * FROM MAT_VALUE_PARAM_CODE_STG;
+
+
+
+
+
+-- 이관 사전작업 (초기화 후 재테스트용).sql 실행
+인수인계_김찬중\04_DBaaS Cloud 이관 (TO-BE)\Step2. Custom 매핑 테이블 이관\1. 이관 사전작업 (초기화 후 재테스트용).sql
+
+
+/*
+## MWP DB (소재 통합) — 백업 (extract_mwp_prod_sql.py)
+
+CREATE TABLE BK_WP_MATL_SUPLR_CTRL_20261108 AS
+	SELECT * FROM WP_MATL_SUPLR_CTRL;	
+
+CREATE TABLE BK_WP_MATL_MAIN_SUB_CRITR_20261108 AS	
+	SELECT * FROM WP_MATL_MAIN_SUB_CRITR;
+
+CREATE TABLE BK_WP_MATL_MAIN_SPEC_20261108 AS
+	SELECT * FROM WP_MATL_MAIN_SPEC;
+
+
+SELECT * FROM BK_WP_MATL_SUPLR_CTRL_20261108;	
+SELECT * FROM BK_WP_MATL_MAIN_SUB_CRITR_20261108;	
+SELECT * FROM BK_WP_MATL_MAIN_SPEC_20261108;	
+
+
+****[실행 전 주의] STEp 10. MAT_SHIPMENT 단계 생략 ****
+
+스텝14-2 까지 실행 후 스톱 -> 해외사업장 I/F 실행 -> 검증SQL 진행 -> 
+이상 있으면 -> 스텝 1 부터 다시 진행
+이상 없으면 -> 스텝15 진행
+
+* 스텝15 : MAT_ITEM : 각각 15개 (총30개)
+
+
+
+
+-- 파이썬 스크립트 실행
+인수인계_김찬중\04_DBaaS Cloud 이관 (TO-BE)\Step2. Custom 매핑 테이블 이관\yms-tobe-migration
+
+```sql
+
+MAT_CYLINDER_MNGT	
+	- MATL_CODE
+	- MWP_CODE	
+MAT_CYLINDER_MNGT_HIST
+	- MATL_CODE
+	- MWP_CODE	
+MAT_INSP_INFO
+	- MATL_CODE
+	- MWP_CODE	
+MAT_MATERIAL_UNIT	
+	- VENDOR_COMMENT
+MAT_SHIPMENT	
+	- MATL_CODE
+	- MWP_CODE	
+MAT_SPEC_DETAIL	
+	- SPEC_NO_ID
+	- PARAM_CODE
+	- OCAP_YN
+	- WARNING_MAIL_YN
+MAT_SPEC_DETAIL_LOG	
+	- SPEC_NO_ID
+	- PARAM_CODE
+	- OCAP_YN
+	- WARNING_MAIL_YN
+MAT_SPEC_INFO
+	- MWP_CODE
+	- INPUT_DIVISION
+	- REPRSN_VENDOR_NAME
+	- IQC_DIVISION
+	- IQC_MATL_TYPE
+	- LINE_LIST
+MAT_VALUE	
+	- PARAM_CODE
+MAT_WARNING_HIST	
+	- MWP_CODE
+	- PARAM_CODE
+
+MATL_EXPIRE_MAIL_HIST
+	- MWP_CODE
+	
+	
+
+-- 이관 결과 조회
+SELECT * FROM MIG2_CUSTOM_DATA_RESULT mcdr;
+
+
+-- MWP 쿼리 추출 파일 전달 (extract_mwp_prod_sql.py)
+인수인계_김찬중\04_DBaaS Cloud 이관 (TO-BE)\Step2. Custom 매핑 테이블 이관\yms-tobe-migration\mwp_prod_sql_output
