@@ -1,152 +1,416 @@
-step_no: "24"
-step_name: "INPUT_DIVISION_SYNC"
-depends_on: ["03", "04", "13", "20", "23"]
+"""
+MWP 운영 DB 반영용 SQL 추출 스크립트 — [GAP 전용] 10/30 · 11/2 각 1회 실행
+======================================================================
+원본(mwp_prod_sql_extract.py)은 10/27 1차 추출(5년치 전체)에 사용.
+이 파일은 갭 이관일(10/30, 11/2)마다 "그날 갭 이관으로 바뀐 것만" 추출한다.
+같은 파일을 2회 재사용하며, 실행 전 CONFIG의 RUN_LABEL / PREV_BACKUP_SUFFIX 두 값만
+그날 날짜로 바꾼다. 두 회차의 산출물은 11/2에 운영팀에 순서대로 전달한다.
 
-# ════════════════════════════════════════════════════════════════════════════
-# Step 24 — INPUT_DIVISION 동기화  [GAP 전용, 신규]
-# ════════════════════════════════════════════════════════════════════════════
-# 배경 (박민호 님 요청, 11/16)
-#   소재표준에서는 결재 후 표준 스펙 번호가 부여되었는데, MWP_CODE 로 연결된 3개 테이블의
-#   INPUT_DIVISION 이 'MANUAL' 같은 자리표시 값으로 남아 비매칭이 생겼다.
-#     통합 DB (mwp)   : MATL_MWP_CODE_MST
-#     DBaaS  (dbaas)  : MAT_SPEC_INFO, MATL_SUPLRL_MTD
-#
-# 처리 범위 (11/16 확정)
-#   - 자리표시 값(MANUAL / TEMP_SPEC / TEMP_MGMT_LINE / NULL)이 들어 있는 행만 갱신한다.
-#   - 이미 정식 번호가 들어 있는 행은 건드리지 않는다 (예: MST 가 적용중 번호보다 높은 번호를 갖는 29건,
-#     0204-009287 의 KMA05162-019 는 그대로 둔다).
-#   - 소재표준이 없는 코드(554건)는 기준값이 없으므로 MANUAL 그대로 둔다.
-#   - 미작성(001), 복원 결재중(009), Drop(010), TEMP 표준 번호, 삭제(D) 행은 기준값 후보에서 제외한다.
-#   - 갱신 컬럼은 INPUT_DIVISION 하나뿐이다 (LINE_LIST 등은 건드리지 않는다).
-#
-# 기준값 선택 (코드(MWP_CODE)마다 1개)
-#   우선순위: 적용중(004) > 진행(002/003/005/008) > 폐기(007) > 구버전(006), 같은 순위에서는 큰 SPEC_NO_ID.
-#
-# 하위 스텝 (순서 고정, 24-1 이 FAIL 이면 24-2 는 실행하지 않는다)
-#   24-1  MST 갱신      : MATL_MWP_CODE_MST.INPUT_DIVISION (MWP 내부)
-#   24-2  DBaaS 동기화  : MST 값을 읽어 MAT_SPEC_INFO / MATL_SUPLRL_MTD 의 자리표시 값을 같은 값으로 맞춤
-#
-# 재실행: 현재 값이 자리표시일 때만 갱신하므로 두 번째 실행부터 0건 (검증도 0건이어야 PASS).
-# 산출물: output_dir 에 변경 목록 CSV, MST 운영 반영용 UPDATE SQL, 롤백 SQL 을 남긴다 (실행 전에 먼저 저장).
-#   - 운영 MST 는 개발 DB 와 따로 반영해야 한다. 24_1_MST_UPDATE_*.sql 을 운영팀에 전달한다
-#     (UPDATE 마다 ROWNUM <= 1 + 변경 전 값 조건 포함, 10,000건/파일, 파일 끝 COMMIT).
-#
-# scope 설정
-#   PLACEHOLDER_ONLY (기본, 확정된 범위) : 자리표시 값만 갱신
-#   ALL_MISMATCH                        : 소재표준 번호와 다른 모든 값을 덮어씀. 29건(MST 가 004 보다 높은 번호)과
-#                                         0204-009287 의 11/9 보정값이 되돌려지므로 개발팀 확정 전에는 쓰지 않는다.
+[GAP 변경 이유]
+이미 운영에 보낸(또는 보낼) 행을 다시 뽑으면 운영에서 PK 충돌이 나므로,
+"그날 갭 이관 직전 스냅샷"과 비교해 그날 생긴/바뀐 것만 뽑는다.
+  - 1(MATL_MWP_CODE_MST), 6(MATL_MAIN_SPEC_HIST): 스냅샷에 없는 행만 INSERT (NOT EXISTS)
+  - 2,3,4(WP_MATL_SUPLR_CTRL/WP_MATL_MAIN_SUB_CRITR/WP_MATL_MAIN_SPEC):
+    스냅샷과 값 비교(INNER JOIN + NVL)해서 바뀐 행만 UPDATE
+  - 5(MATL_OCAP_JUDGE_HIST/Step15-3): [10/27 수정] 행 단위 UPDATE (아래 [10/27 수정] 참고)
+  - ETL_PROCESS: 개발팀 별도 스크립트로 전달 — 이 파일에서 제외
 
-common: &common
-  scope: "PLACEHOLDER_ONLY"
-  placeholder_values: ["MANUAL", "TEMP_SPEC", "TEMP_MGMT_LINE"]
-  include_null: true
-  temp_spec_ids: ["TEMP_SPEC", "TEMP_MGMT_LINE"]
-  output_dir: "step24_out"
+[10/27 수정 사항 — 5년치 추출 스크립트(extract_mwp_prod_sql_20261027.py)와 동일 원칙]
+  1. Step15-3: MATL_OCAP_JUDGE_HIST 는 SHIP_ID 가 유일하지 않음(113만 행 / SHIP_ID 15.5만 개).
+     운영 규칙(ROWNUM <= 1)을 지키면서 모든 행이 반영되도록 '개발 DB 의 행 1건 = UPDATE 1문장'으로 생성하고,
+     WHERE 에 NVL(MWP_CODE,'~') <> 신규값 을 넣어 이미 반영된 행은 건드리지 않게 했다.
+     (갭 추출은 007 대상 전체를 다시 뽑으므로, 10/27 에 이미 운영에 반영된 행은 0건 갱신되고 넘어간다.)
+     SHIP_ID 는 개발 DB 값 그대로 리터럴화(문자형이면 따옴표) → 운영 SHIP_ID 인덱스 사용 가능.
+  2. make_update_sql / make_delete_sql: WHERE 값이 None 이면 '= NULL' 대신 'IS NULL'.
+  3. Step4(MAIN_SPEC): USE_TYPE NULL 행이 제외되지 않도록 NVL(USE_TYPE,' ') 사용
+     (스냅샷 DDL 도 동일하게 NVL — 아래 DDL 참고).
+  4. 시작 시 스냅샷 5개 존재 여부를 점검(없으면 즉시 중단).
+  5. Step15-3 대상 SHIP_ID 를 15-3 과 같은 조건(MWP TEMP_V5_SPEC_DETAIL 의 SPEC_INFO_RN=1 속성 → DBaaS MAT_SHIPMENT)으로
+     재현하고, 개발 행은 TO_NUMBER(SHIP_ID) 숫자 비교로 조회 (표기·범위 차이에 무관). 추출 전 TEMP_V5_SPEC_DETAIL 보존 필요.
+  6. 실행 인자: 인자 없으면 전체, 'python <파일> 15-3' 처럼 주면 해당 항목(mst/suplr/critr/spec/15-3/hist)만 실행.
 
-sub_steps:
+[각 회차 작업 순서 — 10/30, 11/2 동일]
+    현행화 -> MIG 적재 -> 결과테이블 TRUNCATE -> [★ 스냅샷 5개 생성 (접미사 = 당일)]
+        -> 파이썬 TO-BE 갭 이관 -> 이 스크립트 실행 (RUN_LABEL/PREV_BACKUP_SUFFIX = 당일)
 
-  # ══════════════════════════════════════════════════════════════════════════
-  # 24-1: MST INPUT_DIVISION 갱신 (MWP 내부)
-  # ══════════════════════════════════════════════════════════════════════════
-  - <<: *common
-    step_no: "24-1"
-    step_name: "MST_INPUT_DIVISION_SYNC"
-    parent_step_no: "24"
-    source_db: "mwp"
-    target_db: "mwp"
-    exec_type: "MEMORY"
-    result_type: "ROWCOUNT"
+  - 스냅샷을 현행화 "이전"에 뜨면 현행화로 새로 들어온 행이 기준에 없어 UPDATE형(2,3,4)에서 누락.
+  - 갭 이관 "이후"에 뜨면 변경분이 기준선에 섞여 추출 안 됨.
+  - 11/2 스냅샷은 10/30 갭 이관 결과를 이미 포함하므로, 11/2 추출에는 10/30분이 다시 나오지 않는다.
 
-    # 코드별 기준값을 고르고, 갱신 대상(자리표시 값 + 기준값과 다름)만 돌려준다.
-    # {TEMP_SPEC_LIST}, {SCOPE_FILTER} 는 소스가 위 설정값으로 바꿔 넣는다.
-    pick_sql: |
-      WITH CAND AS (
-        SELECT M.MWP_CODE
-             , M.INPUT_DIVISION AS MST_VALUE
-             , S.SPEC_NO_ID
-             , C.STATUS_SEG
-             , CASE C.STATUS_SEG
-                    WHEN '004' THEN 1
-                    WHEN '002' THEN 2
-                    WHEN '003' THEN 2
-                    WHEN '005' THEN 2
-                    WHEN '008' THEN 2
-                    WHEN '007' THEN 3
-                    WHEN '006' THEN 4
-               END AS PRIO
-          FROM MATL_MWP_CODE_MST M
-         INNER JOIN WP_MATL_SUPLR_CTRL S
-                 ON S.MATL_ID = M.MATL_CODE
-                AND S.VENDOR_ID = M.VENDOR_ID
-                AND S.MWP_CODE = M.MWP_CODE
-         INNER JOIN WP_MATL_MAIN_SUB_CRITR C
-                 ON C.MATL_CODE = S.MATL_ID
-                AND C.SPEC_NO_ID = S.SPEC_NO_ID
-         WHERE NVL(S.USE_TYPE, ' ') != 'D'
-           AND S.SPEC_NO_ID NOT IN ({TEMP_SPEC_LIST})
-           AND C.STATUS_SEG IN ('002', '003', '004', '005', '006', '007', '008')
-      ),
-      PICK AS (
-        SELECT MWP_CODE, MST_VALUE, SPEC_NO_ID AS PICK_VALUE, STATUS_SEG AS PICK_STATUS
-          FROM (SELECT CAND.*
-                     , ROW_NUMBER() OVER (PARTITION BY MWP_CODE ORDER BY PRIO, SPEC_NO_ID DESC) AS RN
-                  FROM CAND)
-         WHERE RN = 1
-      )
-      SELECT P.MWP_CODE, P.MST_VALUE, P.PICK_VALUE, P.PICK_STATUS
-        FROM PICK P
-       WHERE {SCOPE_FILTER}
-         AND NVL(P.MST_VALUE, '~') <> P.PICK_VALUE
-       ORDER BY P.MWP_CODE
+[두 회차 산출물을 11/2에 전달할 때 — 순서 중요]
+  - 폴더를 하나로 합치지 말고 회차별 폴더 그대로, 10/30 -> 11/2 순서로 실행.
+    (같은 행이 두 번 바뀌었다면 10/30 UPDATE 후 11/2 UPDATE가 적용되어야 최종값이 맞다.)
+  - ROLLBACK은 반대로 11/2 -> 10/30 순서.
+  - 파일명이 같은 폴더끼리 덮어쓰이지 않도록 OUTPUT_DIR에 RUN_LABEL이 붙는다.
 
-    # 변경 전 값이 그대로일 때만 갱신 (다른 경로가 먼저 바꾼 행은 건드리지 않음). OLD_KEY 는 NULL 이면 '~'.
-    update_mst_sql: |
-      UPDATE MATL_MWP_CODE_MST
-         SET INPUT_DIVISION = :NEW_VALUE
-       WHERE MWP_CODE = :MWP_CODE
-         AND NVL(INPUT_DIVISION, '~') = :OLD_KEY
+MWP 개발 DB에서 아래 5개 스냅샷을 생성 (<SUFFIX> = 당일 날짜, PREV_BACKUP_SUFFIX와 동일):
 
-  # ══════════════════════════════════════════════════════════════════════════
-  # 24-2: MST 값을 DBaaS 두 테이블에 맞춤 (MWP 읽기 → DBaaS 갱신)
-  # ══════════════════════════════════════════════════════════════════════════
-  # 규칙: MST 에 정식 번호가 있고(자리표시·NULL 아님), DBaaS 행의 값이 자리표시일 때만 MST 값으로 바꾼다.
-  #       MST 에 없는 MWP_CODE(예: 23-1 이 방금 만든 코드)는 DBaaS 에도 행이 없으므로 대상이 아니다.
-  - <<: *common
-    step_no: "24-2"
-    step_name: "DBAAS_INPUT_DIVISION_SYNC"
-    parent_step_no: "24"
-    source_db: "mwp"
-    target_db: "dbaas"
-    exec_type: "MEMORY"
-    result_type: "ROWCOUNT"
+    CREATE TABLE BK_MATL_MWP_CODE_MST_<SUFFIX> AS
+        SELECT MWP_CODE FROM MATL_MWP_CODE_MST;
 
-    mst_select_sql: |
-      SELECT MWP_CODE, INPUT_DIVISION
-        FROM MATL_MWP_CODE_MST
-       WHERE MWP_CODE IS NOT NULL
+    CREATE TABLE BK_WP_MATL_SUPLR_CTRL_<SUFFIX> AS
+        SELECT MATL_ID, VENDOR_ID, SPEC_NO_ID, PLANT_CODE, MWP_CODE FROM WP_MATL_SUPLR_CTRL;
 
-    spec_info_select_sql: |
-      SELECT SPEC_ID AS KEY_VALUE, MWP_CODE, INPUT_DIVISION
-        FROM MAT_SPEC_INFO
-       WHERE MWP_CODE IS NOT NULL
-         AND MWP_CODE != '-'
-         AND {SCOPE_FILTER}
+    CREATE TABLE BK_WP_MATL_MAIN_SUB_CRITR_<SUFFIX> AS
+        SELECT DIVSN_TYPE, MATL_CODE, SPEC_NO_ID, IQC_DIVISION, IQC_MATL_TYPE FROM WP_MATL_MAIN_SUB_CRITR;
 
-    suplrl_select_sql: |
-      SELECT SUPLRL_MTD_CODE AS KEY_VALUE, MWP_CODE, INPUT_DIVISION
-        FROM MATL_SUPLRL_MTD
-       WHERE MWP_CODE IS NOT NULL
-         AND MWP_CODE != '-'
-         AND {SCOPE_FILTER}
+    CREATE TABLE BK_WP_MATL_MAIN_SPEC_<SUFFIX> AS
+        SELECT DIVSN_TYPE, MATL_CODE, SPEC_NO_ID, SPEC_SEQ_ID, VENDOR_ID, PARAM_NAME,
+               PARAM_CODE, SPEC_TYPE, OCAP_YN, WARNING_MAIL_YN
+        FROM WP_MATL_MAIN_SPEC WHERE NVL(USE_TYPE, ' ') != 'D';
+        -- (SPEC_SEQ_ID 포함 권장: PK 기준 비교. 없으면 PARAM_NAME 기준으로 대체 비교하고 경고 출력. SELECT * 도 가능)
 
-    update_spec_info_sql: |
-      UPDATE MAT_SPEC_INFO
-         SET INPUT_DIVISION = :NEW_VALUE
-       WHERE SPEC_ID = :KEY_VALUE
-         AND NVL(INPUT_DIVISION, '~') = :OLD_KEY
+    CREATE TABLE BK_MATL_MAIN_SPEC_HIST_<SUFFIX> AS
+        SELECT MWP_CODE, PARAM_CODE FROM MATL_MAIN_SPEC_HIST;
 
-    update_suplrl_sql: |
-      UPDATE MATL_SUPLRL_MTD
-         SET INPUT_DIVISION = :NEW_VALUE
-       WHERE SUPLRL_MTD_CODE = :KEY_VALUE
-         AND NVL(INPUT_DIVISION, '~') = :OLD_KEY
+    + 삭제(D) 행 기준선(필수, 전체 컬럼): 다운로드 후 · 삭제 행 채번(14-1/23-2) 전에 생성
+    CREATE TABLE BK_BEFORE_NULL_WP_MATL_MAIN_SPEC_<SUFFIX> AS SELECT * FROM WP_MATL_MAIN_SPEC;
+
+10,000건 단위로 파일을 나눠서 저장한다 (운영팀이 파일 단위로 실행 + 대기).
+"""
+
+import glob
+import os
+import sys
+from datetime import datetime, date
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src", "common"))
+from db_connector import DBConnectionManager  # 기존 프로젝트 공통 모듈 재사용
+
+# ══════════════════════════════════════════════════════════════
+# CONFIG — 실행 전 반드시 확인/수정
+# ══════════════════════════════════════════════════════════════
+
+CONFIG_DB_PATH = "config/config_db.yaml"   # 기존 프로젝트의 DB 접속 정보 재사용
+RUN_LABEL = "20261102"                      # [GAP] 회차 라벨: 10/30 -> "20261030", 11/2 -> "20261102"
+OUTPUT_DIR = f"mwp_prod_sql_output_gap_{RUN_LABEL}"   # 회차별 별도 디렉토리 (산출물 덮어쓰기 방지)
+CHUNK_SIZE = 10000                          # 파일당 최대 문장 수 (운영팀 요청사항)
+
+# [GAP] "현행화 후 ~ 파이썬 갭 이관 전"에 떠둔 기준선 백업 날짜 접미사.
+# 위 docstring의 CREATE TABLE 날짜와 반드시 일치시킬 것.
+PREV_BACKUP_SUFFIX = "20261102"             # 당일 스냅샷 접미사 (11/2에는 "20261102")
+
+IN_LIST_SIZE = 900                          # IN (...) 한 번에 넣는 바인드 개수 (Oracle 한도 1000)
+TUPLE_CHUNK = 40                            # DBaaS 조회 시 한 번에 넣는 5대 속성 조합 수 (바인드 200개)
+
+SNAPSHOT_TABLES = ["MATL_MWP_CODE_MST", "WP_MATL_SUPLR_CTRL", "WP_MATL_MAIN_SUB_CRITR",
+                   "WP_MATL_MAIN_SPEC", "MATL_MAIN_SPEC_HIST"]
+
+
+# ══════════════════════════════════════════════════════════════
+# 공통 유틸 — 리터럴 SQL 값 포맷팅 (원본과 동일)
+# ══════════════════════════════════════════════════════════════
+
+def sql_literal(value) -> str:
+    """Python 값을 Oracle SQL 리터럴 문자열로 변환"""
+    if value is None:
+        return "NULL
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (datetime, date)):
+        return f"TO_DATE('{value.strftime('%Y-%m-%d %H:%M:%S')}', 'YYYY-MM-DD HH24:MI:SS')"
+    escaped = str(value).replace("'", "''")
+    return f"'{escaped}'"
+
+
+def write_chunked_sql(statements: list, table_name: str, op_label: str):
+    """statements 리스트를 CHUNK_SIZE 단위로 나눠서, 테이블별 하위 폴더에 .sql 파일로 저장"""
+    table_dir = os.path.join(OUTPUT_DIR, table_name)
+    os.makedirs(table_dir, exist_ok=True)
+    # [11/01] 같은 폴더에 이전 실행 파일이 남아 있으면(예: 이전 4개 파트 → 이번 2개 파트, 또는 이번 0건) 오래된 파트가
+    #   섞여 운영에 전달되므로, 이번에 쓸 종류(op_label)의 기존 파트 파일을 먼저 지운다.
+    #   [11/01] 파일명에 테이블명 접두어(예: WP_MATL_MAIN_SPEC_UPDATE_part01_of_02.sql)가 붙으므로, 접두어 없는 이전 형식도 함께 정리한다.
+    for pat in (f"{table_name}_{op_label}_part*_of_*.sql", f"{op_label}_part*_of_*.sql"):
+        for old in glob.glob(os.path.join(table_dir, pat)):
+            os.remove(old)
+    total = len(statements)
+    if total == 0:
+        print(f"  [{table_name}][{op_label}] 대상 0건 — 파일 생성 안 함")
+        return
+
+    n_files = (total + CHUNK_SIZE - 1) // CHUNK_SIZE
+    for i in range(n_files):
+        chunk = statements[i * CHUNK_SIZE: (i + 1) * CHUNK_SIZE]
+        filename = f"{table_name}_{op_label}_part{i+1:02d}_of_{n_files:02d}.sql"  # [11/01] 테이블명 접두어
+        filepath = os.path.join(table_dir, filename)
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write("SET DEFINE OFF;\n")
+            f.write(f"-- {table_name} {op_label} — {len(chunk)}건 (전체 {total}건 중 {i+1}/{n_files} 파일)\n")
+            for stmt in chunk:
+                f.write(stmt + "\n")
+            f.write("COMMIT;\n")
+        print(f"  [{table_name}][{op_label}] {filepath} 생성 완료 ({len(chunk)}건)")
+
+
+def make_insert_sql(table: str, row: dict) -> str:
+    cols = list(row.keys())
+    vals = [sql_literal(row[c]) for c in cols]
+    return f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(vals)});"
+
+
+def where_clause_of(where_cols: dict) -> str:
+    """WHERE 조건 생성 — 값이 None 이면 '= NULL'(항상 거짓) 대신 'IS NULL'"""
+    parts = []
+    for c, v in where_cols.items():
+        if v is None:
+            parts.append(f"{c} IS NULL")
+        else:
+            parts.append(f"{c} = {sql_literal(v)}")
+    return " AND ".join(parts)
+
+
+def make_update_sql(table: str, set_cols: dict, where_cols: dict, extra_where: str = None) -> str:
+    """운영 반영 규칙: 항상 ROWNUM <= 1.  extra_where 는 'AND' 로 이어붙일 추가 조건(선택)."""
+    set_clause = ", ".join(f"{c} = {sql_literal(v)}" for c, v in set_cols.items())
+    where_clause = where_clause_of(where_cols)
+    if extra_where:
+        where_clause += f" AND {extra_where}"
+    return f"UPDATE {table} SET {set_clause} WHERE {where_clause} AND ROWNUM <= 1;"
+
+
+def make_delete_sql(table: str, where_cols: dict) -> str:
+    """INSERT 롤백용 — ROWNUM<=1로 방금 넣은 행 1건만 안전하게 삭제"""
+    return f"DELETE FROM {table} WHERE {where_clause_of(where_cols)} AND ROWNUM <= 1;"
+
+
+def fetch_all_dict(cursor) -> list:
+    """10,000건마다 진행 상황을 출력하며 fetch (대용량 쿼리 진행 확인용)"""
+    cols = [c[0] for c in cursor.description]
+    rows = []
+    while True:
+        batch = cursor.fetchmany(10000)
+        if not batch:
+            break
+        rows.extend(dict(zip(cols, r)) for r in batch)
+        print(f"    ...{len(rows):,}건 fetch 중")
+    return rows
+
+
+def check_backup_tables(mwp_cursor):
+    """시작 시 스냅샷 존재 여부 점검 — 없으면 즉시 중단 (조용히 0건/ORA-00942 방지)"""
+    missing = []
+    for t in SNAPSHOT_TABLES:
+        name = f"BK_{t}_{PREV_BACKUP_SUFFIX}"
+        mwp_cursor.execute("SELECT COUNT(*) FROM USER_TABLES WHERE TABLE_NAME = :1", [name])
+        if mwp_cursor.fetchone()[0] == 0:
+            missing.append(name)
+    if missing:
+        raise RuntimeError("스냅샷 테이블이 없습니다(PREV_BACKUP_SUFFIX 또는 스냅샷 생성 여부 확인): "
+                           + ", ".join(missing))
+    print(f"스냅샷 5개 확인 완료 (접미사 {PREV_BACKUP_SUFFIX})")
+    # [11/01] 시작 시점에 기준 컬럼 상태를 먼저 보여준다 (각 추출 단계에서 조용히 약한 비교로 떨어지는 것을 조기에 확인)
+    for t, col in (("WP_MATL_SUPLR_CTRL", "PLANT_CODE"), ("WP_MATL_MAIN_SUB_CRITR", "DIVSN_TYPE"),
+                   ("WP_MATL_MAIN_SPEC", "SPEC_SEQ_ID")):
+        ok = snapshot_has_column(mwp_cursor, f"BK_{t}_{PREV_BACKUP_SUFFIX}", col)
+        print(f"  스냅샷 BK_{t}_{PREV_BACKUP_SUFFIX}.{col}: {'있음(PK 비교)' if ok else '⚠️ 없음(약한 비교로 대체)'}")
+    if RUN_LABEL != PREV_BACKUP_SUFFIX:
+        print(f"  ⚠️ 경고: RUN_LABEL({RUN_LABEL}) 과 PREV_BACKUP_SUFFIX({PREV_BACKUP_SUFFIX}) 이 다릅니다 — 의도한 값인지 확인")
+
+
+# ══════════════════════════════════════════════════════════════
+# 1. MATL_MWP_CODE_MST — [GAP] 기준선 이후 새로 생긴 MWP_CODE만 INSERT
+#    (원본은 전체 INSERT — 기준선 백업(PREV_BACKUP_SUFFIX)에 없는 MWP_CODE만 추출)
+# ══════════════════════════════════════════════════════════════
+
+def extract_matl_mwp_code_mst_gap(mwp_cursor):
+    print("[1/6] MATL_MWP_CODE_MST — 기준선 이후 신규 MWP_CODE 조회 중...")
+    mwp_cursor.execute(f"""
+        SELECT A.*
+        FROM MATL_MWP_CODE_MST A
+        WHERE NOT EXISTS (
+            SELECT 1 FROM BK_MATL_MWP_CODE_MST_{PREV_BACKUP_SUFFIX} B
+            WHERE B.MWP_CODE = A.MWP_CODE
+        )
+    """)
+    rows = fetch_all_dict(mwp_cursor)
+    statements = [make_insert_sql("MATL_MWP_CODE_MST", r) for r in rows]
+    write_chunked_sql(statements, "MATL_MWP_CODE_MST", "INSERT")
+    rollback = [make_delete_sql("MATL_MWP_CODE_MST", {"MWP_CODE": r["MWP_CODE"]}) for r in rows]
+    write_chunked_sql(rollback, "MATL_MWP_CODE_MST", "ROLLBACK")
+
+
+# ══════════════════════════════════════════════════════════════
+# 2. WP_MATL_SUPLR_CTRL — [GAP] 기준선 스냅샷 대비 변경분 UPDATE
+#    (원본은 2026-08-26 마이그 이전 백업과 비교 → 11/2용은 기준선 백업과 비교로 교체)
+# ══════════════════════════════════════════════════════════════
+
+def extract_wp_matl_suplr_ctrl_gap(mwp_cursor):
+    print("[2/6] WP_MATL_SUPLR_CTRL — 기준선 이후 변경분 UPDATE 대상 조회 중...")
+    snap = f"BK_WP_MATL_SUPLR_CTRL_{PREV_BACKUP_SUFFIX}"
+    # [PK 기준] PK = (MATL_ID, VENDOR_ID, SPEC_NO_ID, PLANT_CODE). 같은 (MATL_ID, VENDOR_ID, SPEC_NO_ID)에
+    #   플랜트별 여러 행이 있어 PLANT_CODE 없이 ROWNUM<=1 로 갱신하면 첫 행만 갱신된다 → WHERE 에 PLANT_CODE 포함.
+    #   스냅샷에 PLANT_CODE 가 없으면 변경 감지 조인만 3개 키로 대체하고 같은 PK 문장은 1건으로 합친다.
+    has_plant = snapshot_has_column(mwp_cursor, snap, "PLANT_CODE")
+    join_cond = "A.MATL_ID = B.MATL_ID AND A.VENDOR_ID = B.VENDOR_ID AND A.SPEC_NO_ID = B.SPEC_NO_ID"
+    if has_plant:
+        join_cond += " AND A.PLANT_CODE = B.PLANT_CODE"
+        print("  스냅샷 조인 키: PK (PLANT_CODE 포함)")
+    else:
+        print("  ⚠️ 스냅샷에 PLANT_CODE 가 없어 3개 키로 변경 감지 (UPDATE WHERE 는 PLANT_CODE 포함 PK, 롤백은 구분 가능한 행만)")
+    mwp_cursor.execute(f"""
+        SELECT A.MATL_ID, A.VENDOR_ID, A.SPEC_NO_ID, A.PLANT_CODE, A.MWP_CODE, B.MWP_CODE AS OLD_MWP_CODE
+        FROM WP_MATL_SUPLR_CTRL A
+        INNER JOIN {snap} B
+                ON {join_cond}
+        WHERE NVL(A.MWP_CODE, '~') != NVL(B.MWP_CODE, '~')
+    """)
+    rows = fetch_all_dict(mwp_cursor)
+    pk = lambda r: {"MATL_ID": r["MATL_ID"], "VENDOR_ID": r["VENDOR_ID"],
+                    "SPEC_NO_ID": r["SPEC_NO_ID"], "PLANT_CODE": r["PLANT_CODE"]}
+    uniq, olds = {}, {}
+    for r in rows:
+        k = tuple(pk(r).values())
+        uniq.setdefault(k, r)
+        olds.setdefault(k, set()).add(r["OLD_MWP_CODE"])
+    urows = list(uniq.items())
+    statements = [make_update_sql("WP_MATL_SUPLR_CTRL", {"MWP_CODE": r["MWP_CODE"]}, pk(r)) for _, r in urows]
+    write_chunked_sql(statements, "WP_MATL_SUPLR_CTRL", "UPDATE")
+    rollback = [make_update_sql("WP_MATL_SUPLR_CTRL", {"MWP_CODE": next(iter(olds[k]))}, pk(r))
+                for k, r in urows if len(olds[k]) == 1]
+    skipped = sum(1 for k, _ in urows if len(olds[k]) != 1)
+    if skipped:
+        print(f"  ⚠️ 롤백 SQL 제외 {skipped}건 (이전 값을 한 가지로 특정할 수 없음 — 스냅샷에 PLANT_CODE 가 없을 때 발생)")
+    write_chunked_sql(rollback, "WP_MATL_SUPLR_CTRL", "ROLLBACK")
+
+
+# ══════════════════════════════════════════════════════════════
+# 3. WP_MATL_MAIN_SUB_CRITR — [GAP] 기준선 스냅샷 대비 변경분 UPDATE
+# ══════════════════════════════════════════════════════════════
+
+def extract_wp_matl_main_sub_critr_gap(mwp_cursor):
+    print("[3/6] WP_MATL_MAIN_SUB_CRITR — 기준선 이후 변경분 UPDATE 대상 조회 중...")
+    snap = f"BK_WP_MATL_MAIN_SUB_CRITR_{PREV_BACKUP_SUFFIX}"
+    # [11/01] PK = (DIVSN_TYPE, MATL_CODE, SPEC_NO_ID). 이전에는 DIVSN_TYPE 없이 조인해서, 같은 (소재, 스펙)이
+    #   구분(DIVSN_TYPE)별로 여러 행이면 서로 다른 구분의 스냅샷 행과 비교되어 엉뚱한 변경분이 나올 수 있었다.
+    join_cond = "A.MATL_CODE = B.MATL_CODE AND A.SPEC_NO_ID = B.SPEC_NO_ID"
+    if snapshot_has_column(mwp_cursor, snap, "DIVSN_TYPE"):
+        join_cond = "A.DIVSN_TYPE = B.DIVSN_TYPE AND " + join_cond
+        print("  스냅샷 조인 키: PK (DIVSN_TYPE 포함)")
+    else:
+        print("  ⚠️ 스냅샷에 DIVSN_TYPE 이 없어 (MATL_CODE, SPEC_NO_ID) 로 변경 감지 — 구분별 중복 행이 있으면 부정확")
+    mwp_cursor.execute(f"""
+        SELECT A.DIVSN_TYPE, A.MATL_CODE, A.SPEC_NO_ID, A.IQC_DIVISION, A.IQC_MATL_TYPE,
+               B.IQC_DIVISION AS OLD_IQC_DIVISION, B.IQC_MATL_TYPE AS OLD_IQC_MATL_TYPE
+        FROM WP_MATL_MAIN_SUB_CRITR A
+        INNER JOIN {snap} B
+                ON {join_cond}
+        WHERE NVL(A.IQC_DIVISION, '~') != NVL(B.IQC_DIVISION, '~')
+           OR NVL(A.IQC_MATL_TYPE, '~') != NVL(B.IQC_MATL_TYPE, '~')
+    """)
+    rows = fetch_all_dict(mwp_cursor)
+    pk = lambda r: {"DIVSN_TYPE": r["DIVSN_TYPE"], "MATL_CODE": r["MATL_CODE"], "SPEC_NO_ID": r["SPEC_NO_ID"]}   # PK = (DIVSN_TYPE, MATL_CODE, SPEC_NO_ID)
+    statements = [
+        make_update_sql("WP_MATL_MAIN_SUB_CRITR",
+                         {"IQC_DIVISION": r["IQC_DIVISION"], "IQC_MATL_TYPE": r["IQC_MATL_TYPE"]}, pk(r))
+        for r in rows
+    ]
+    write_chunked_sql(statements, "WP_MATL_MAIN_SUB_CRITR", "UPDATE")
+    rollback = [
+        make_update_sql("WP_MATL_MAIN_SUB_CRITR",
+                         {"IQC_DIVISION": r["OLD_IQC_DIVISION"], "IQC_MATL_TYPE": r["OLD_IQC_MATL_TYPE"]}, pk(r))
+        for r in rows
+    ]
+    write_chunked_sql(rollback, "WP_MATL_MAIN_SUB_CRITR", "ROLLBACK")
+
+
+# ══════════════════════════════════════════════════════════════
+# 4. WP_MATL_MAIN_SPEC — [GAP] 기준선 스냅샷 대비 변경분 UPDATE
+# ══════════════════════════════════════════════════════════════
+
+def snapshot_has_column(mwp_cursor, table, column):
+    """스냅샷 테이블에 해당 컬럼이 있는지 확인 (없으면 ORA-00904 → False)"""
+    try:
+        mwp_cursor.execute(f"SELECT {column} FROM {table} WHERE 1 = 0")
+        return True
+    except Exception:
+        return False
+
+
+def extract_wp_matl_main_spec_gap(mwp_cursor):
+    print("[4/6] WP_MATL_MAIN_SPEC — 기준선 이후 변경분 UPDATE 대상 조회 중...")
+    snap = f"BK_WP_MATL_MAIN_SPEC_{PREV_BACKUP_SUFFIX}"
+    # [PK 기준] WP_MATL_MAIN_SPEC 의 PK = (DIVSN_TYPE, MATL_CODE, SPEC_NO_ID, SPEC_SEQ_ID, VENDOR_ID).
+    #   - UPDATE 의 WHERE 는 항상 PK 만 사용한다 (PARAM_NAME 제외: 한글/특수문자(≥ 등)가 클라이언트
+    #     인코딩에서 깨져 0건 갱신되는 문제 방지, 키 중복으로 엉뚱한 행이 갱신되는 문제 방지).
+    #   - 스냅샷에 SPEC_SEQ_ID 가 없으면 변경 감지용 조인만 PARAM_NAME 으로 대체한다.
+    has_seq = snapshot_has_column(mwp_cursor, snap, "SPEC_SEQ_ID")
+    if has_seq:
+        join_cond = ("A.DIVSN_TYPE = B.DIVSN_TYPE AND A.MATL_CODE = B.MATL_CODE "
+                     "AND A.SPEC_NO_ID = B.SPEC_NO_ID AND A.SPEC_SEQ_ID = B.SPEC_SEQ_ID "
+                     "AND A.VENDOR_ID = B.VENDOR_ID")
+        print("  스냅샷 조인 키: PK (SPEC_SEQ_ID 포함)")
+    else:
+        join_cond = ("A.DIVSN_TYPE = B.DIVSN_TYPE AND A.MATL_CODE = B.MATL_CODE "
+                     "AND A.SPEC_NO_ID = B.SPEC_NO_ID AND A.VENDOR_ID = B.VENDOR_ID "
+                     "AND A.PARAM_NAME = B.PARAM_NAME")
+        print("  ⚠️ 스냅샷에 SPEC_SEQ_ID 가 없어 PARAM_NAME 으로 변경 감지 (UPDATE WHERE 는 PK 사용)")
+    mwp_cursor.execute(f"""
+        SELECT A.DIVSN_TYPE, A.MATL_CODE, A.SPEC_NO_ID, A.SPEC_SEQ_ID, A.VENDOR_ID, A.PARAM_NAME,
+               A.PARAM_CODE, A.SPEC_TYPE, A.OCAP_YN, A.WARNING_MAIL_YN,
+               B.PARAM_CODE AS OLD_PARAM_CODE, B.SPEC_TYPE AS OLD_SPEC_TYPE,
+               B.OCAP_YN AS OLD_OCAP_YN, B.WARNING_MAIL_YN AS OLD_WARNING_MAIL_YN
+        FROM WP_MATL_MAIN_SPEC A
+        INNER JOIN {snap} B
+                ON {join_cond}
+        WHERE NVL(A.USE_TYPE, ' ') != 'D'
+          AND (NVL(A.PARAM_CODE, '~') != NVL(B.PARAM_CODE, '~')
+           OR NVL(A.SPEC_TYPE, '~') != NVL(B.SPEC_TYPE, '~')
+           OR NVL(A.OCAP_YN, '~') != NVL(B.OCAP_YN, '~')
+           OR NVL(A.WARNING_MAIL_YN, '~') != NVL(B.WARNING_MAIL_YN, '~'))
+    """)
+    rows = fetch_all_dict(mwp_cursor)
+
+    # [10/30 추가] 삭제(D) 행: 14-1 / 23-2 가 삭제 행에도 PARAM_CODE 를 채번한다 (복원 시 필요 — 개발팀 요청).
+    #   스냅샷(BK_WP_MATL_MAIN_SPEC_*)은 D 행을 제외하고 떠 있으므로, D 행의 기준선은
+    #   "다운로드 후 ~ 삭제 행 채번 전"에 뜬 전체 컬럼 백업 BK_BEFORE_NULL_WP_MATL_MAIN_SPEC_<PREV_BACKUP_SUFFIX> 를 쓴다.
+    #   (다운로드 이전 백업 BK_ORG_* 를 쓰면, 운영이 이미 가진 삭제 행의 코드(제정 화면에서 생성된 값)까지
+    #    "이번 갭에서 채운 값"으로 오인해 추출한다 — 10/30 AMS29501-002 8건에서 확인)
+    #   - 기준선에 없는 D 행은 이전 값을 NULL 로 본다.
+    #   - 기준선과 4개 컬럼이 같은 D 행은 제외(이미 운영과 같은 값).
+    d_base = f"BK_BEFORE_NULL_WP_MATL_MAIN_SPEC_{PREV_BACKUP_SUFFIX}"
+    mwp_cursor.execute("SELECT COUNT(*) FROM USER_TABLES WHERE TABLE_NAME = :1", [d_base])
+    if mwp_cursor.fetchone()[0] == 0:
+        raise RuntimeError(f"삭제(D) 행 기준선 테이블이 없습니다: {d_base} (다운로드 후, 삭제 행 채번 전 전체 컬럼 백업 필요)")
+    mwp_cursor.execute(f"""
+        SELECT A.DIVSN_TYPE, A.MATL_CODE, A.SPEC_NO_ID, A.SPEC_SEQ_ID, A.VENDOR_ID, A.PARAM_NAME,
+               A.PARAM_CODE, A.SPEC_TYPE, A.OCAP_YN, A.WARNING_MAIL_YN,
+               B.PARAM_CODE AS OLD_PARAM_CODE, B.SPEC_TYPE AS OLD_SPEC_TYPE,
+               B.OCAP_YN AS OLD_OCAP_YN, B.WARNING_MAIL_YN AS OLD_WARNING_MAIL_YN
+        FROM WP_MATL_MAIN_SPEC A
+        LEFT JOIN {d_base} B
+               ON A.DIVSN_TYPE = B.DIVSN_TYPE AND A.MATL_CODE = B.MATL_CODE
+              AND A.SPEC_NO_ID = B.SPEC_NO_ID AND A.SPEC_SEQ_ID = B.SPEC_SEQ_ID
+              AND A.VENDOR_ID = B.VENDOR_ID
+        WHERE NVL(A.USE_TYPE, ' ') = 'D'
+          AND A.PARAM_CODE IS NOT NULL
+          AND (   B.MATL_CODE IS NULL
+               OR NVL(A.PARAM_CODE, '~') != NVL(B.PARAM_CODE, '~')
+               OR NVL(A.SPEC_TYPE, '~') != NVL(B.SPEC_TYPE, '~')
+               OR NVL(A.OCAP_YN, '~') != NVL(B.OCAP_YN, '~')
+               OR NVL(A.WARNING_MAIL_YN, '~') != NVL(B.WARNING_MAIL_YN, '~'))
+    """)
+    d_rows = fetch_all_dict(mwp_cursor)
+    print(f"  삭제(D) 행 변경분(기준선 {d_base}): {len(d_rows):,}건 / 일반 행 변경분: {len(rows):,}건")
+    rows = rows + d_rows
+
+    pk = lambda r: {"DIVSN_TYPE": r["DIVSN_TYPE"], "MATL_CODE": r["MATL_CODE"],
+                    "SPEC_NO_ID": r["SPEC_NO_ID"], "SPEC_SEQ_ID": r["SPEC_SEQ_ID"],
+                    "VENDOR_ID": r["VENDOR_ID"]}
+    statements = [
+        make_update_sql("WP_MATL_MAIN_SPEC",
+                         {"PARAM_CODE": r["PARAM_CODE"], "SPEC_TYPE": r["SPEC_TYPE"],
+                          "OCAP_YN": r["OCAP_YN"], "WARNING_MAIL_YN": r["WARNING_MAIL_YN"]}, pk(r))
+        for r in rows
+    ]
+    write_chunked_sql(statements, "WP_MATL_MAIN_SPEC", "UPDATE")
+    rollback = [
+        make_update_sql("WP_MATL_MAIN_SPEC",
+                         {"PARAM_CODE": r["OLD_PARAM_CODE"], "SPEC_TYPE": r["OLD_SPEC_TYPE"],
+                          "OCAP_YN": r["OLD_OCAP_YN"], "WARNING_MAIL_YN": r["OLD_WARNING_MAIL_YN"]}, pk(r))
+        for r in rows
+    ]
+    write_chunked_sql(rollback, "WP_MATL_MAIN_SPEC", "ROLLBACK")
+
+
+
+
