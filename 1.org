@@ -1,45 +1,328 @@
-[YMS DR -> DBaaS  이관 테이블]
-MAT_CODE	
-MAT_CYLINDER_MNGT	
-MAT_DIRECT_DELIVERY_MNGT	
-MAT_FLOAD_LOG	
-MAT_INSP_INFO	
-MAT_ITEM	
-MAT_MATERIAL_UNIT	
-MAT_OCAP_HIST	
-MAT_SHIPMENT	
-MAT_SPEC_DETAIL	
-MAT_SPEC_DETAIL_LOG	
-MAT_SPEC_INFO	
-MAT_TRACE_LOG	
-MAT_USERINFO	
-MAT_VALUE	
-MAT_VENDOR_MANAGE	
-MAT_WARNING_HIST	
-MAT_WMAIL	
-MAT_WMAIL_NCR	
-MAT_WMAIL_VENDOR	
-MAT_WP_DAILY_SUM	
-MAT_WP_PRODCT_DAILY	
-MATL_CPK_GRADE_SUM	
-MAT_CYLINDER_MNGT_HIST	
-MATL_EXPIRE_MAIL_HIST	
+"""
+YMS Phase2 TO-BE 이관 프로그램 — 전체 오케스트레이터 (v2.1.0, 갭 이관용)
+
+갭 이관(10/30, 11/2) 변경점 — 5년치 main.py 대비:
+  - Step17(ETL_PROCESS)은 운영팀 별도 쿼리이므로 STEP_REGISTRY / CONFIG_PATHS에서 제외
+  - Step23(진행 중/TEMP 코드 선부여: 23-1 MWP_CODE, 23-2 PARAM_CODE)을 맨 마지막에 추가
+  - Step24(INPUT_DIVISION 동기화: 24-1 MST, 24-2 DBaaS MAT_SPEC_INFO/MATL_SUPLRL_MTD)를 Step23 뒤에 추가 (11/16)
+"""
+
+import sys
+import os
+import importlib.util
+from datetime import datetime
+import yaml
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "common"))
+
+from db_connector import DBConnectionManager
+from result_repository import ResultRepository
+from verify_engine import VerifyEngine
+from logger import MigrationLogger
+from console_printer import ConsolePrinter
+from run_manager import RunManager
 
 
-[1:1 테이블]
-MATL_CPK_GRADE_SUM
-MAT_CODE
-MAT_FLOAD_LOG
-MAT_ITEM
-MAT_OCAP_HIST
-MAT_TRACE_LOG
-MAT_USERINFO
-MAT_VENDOR_MANAGE
-MAT_WMAIL
-MAT_WMAIL_NCR
-MAT_WMAIL_VENDOR
-MAT_WP_DAILY_SUM
-MAT_WP_PRODCT_DAILY
+# 순서도 기준 실행 순서
+# v2.1.0 변경사항:
+#   - 19(MATL_MAIN_SPEC_HIST), 20(MATL_SUPLRL_MTD), 21(과거 사명 소급) 추가
+#   - 구 Step14-3(WARNING_HIST_PARAM_CODE_MERGE) → Step22로 번호 변경 + 맨 마지막으로 이동
+#     (Step21이 MWP_CODE를 채워준 뒤에 조인해야 과거 사명 대상까지 PARAM_CODE가 채워짐,
+#      개발팀 검증 과정에서 확정)
+STEP_REGISTRY = [
+    ("01",   "step01_spec_info"),
+    ("02",   "step02_spec_detail"),
+    ("03",   "step03_mwp_code_mst"),
+    ("04",   "step04_spec_info_update"),
+    ("05",   "step05_suplr_ctrl"),
+    ("06",   "step06_sub_critr"),
+    ("07",   "step07_cylinder_mngt"),
+    ("08",   "step08_cylinder_hist"),
+    ("09",   "step09_insp_info"),
+    ("10",   "step10_shipment"),
+    ("11",   "step11_ocap_hist"),
+    ("11-1", "step11_1_warning_hist"),
+    ("12",   "step12_mat_code"),
+    ("13",   "step13_mwp_code_supplement"),
+    ("14-1", "step14_1_main_spec"),
+    ("14-2", "step14_2_spec_detail_update"),
+    ("15",   "step15_retro_scrap_update"),
+    ("16",   "step16_mat_item"),
+    ("18",   "step18_expire_mail_hist"),
+    ("19",   "step19_main_spec_hist"),
+    ("20",   "step20_suplrl_mtd"),
+    ("21",   "step21_vendor_name_hist_mwp_code_backfill"),
+    ("22",   "step22_warning_hist"),
+    # 갭 전용: 반드시 맨 마지막(Step13/14-1/14-2 이후), 운영 SQL 추출 이전
+    ("23",   "step23_temp_param_code"),
+    # 갭 전용: Step23 이후, 운영 SQL 추출 이전. 자리표시 INPUT_DIVISION(MANUAL 등)을 소재표준 번호로 맞춤
+    ("24",   "step24_input_division_sync"),
+]
 
-[그 외 파이썬 스크립트로 이관 처리]
-- 1:1 중에서도 포함되는 테이블이 존재 함
+CONFIG_PATHS = {
+    "01":   "config/config_step01_spec_info.yaml",
+    "02":   "config/config_step02_spec_detail.yaml",
+    "03":   "config/config_step03_mwp_code_mst.yaml",
+    "04":   "config/config_step04_spec_info_update.yaml",
+    "05":   "config/config_step05_suplr_ctrl.yaml",
+    "06":   "config/config_step06_sub_critr.yaml",
+    "07":   "config/config_step07_cylinder.yaml",
+    "08":   "config/config_step08_cylinder_hist.yaml",
+    "09":   "config/config_step09_insp_info.yaml",
+    "10":   "config/config_step10_shipment.yaml",
+    "11":   "config/config_step11_ocap_hist.yaml",
+    "11-1": "config/config_step11_1_warning_hist.yaml",
+    "12":   "config/config_step12_mat_code.yaml",
+    "13":   "config/config_step13_mwp_code_supplement.yaml",
+    "14-1": "config/config_step14_1_main_spec.yaml",
+    "14-2": "config/config_step14_2_spec_detail_update.yaml",
+    "15":   "config/config_step15_retro_scrap_update.yaml",
+    "16":   "config/config_step16_mat_item.yaml",
+    "18":   "config/config_step18_expire_mail_hist.yaml",
+    "19":   "config/config_step19_main_spec_hist.yaml",
+    "20":   "config/config_step20_suplrl_mtd.yaml",
+    "21":   "config/config_step21_vendor_name_hist_mwp_code_backfill.yaml",
+    "22":   "config/config_step22_warning_hist.yaml",
+    "23":   "config/config_step23_temp_param_code.yaml",
+    "24":   "config/config_step24_input_division.yaml",
+}
+
+
+def _load_step_module(step_no: str, folder_name: str):
+    """
+    각 stepXX/main.py를 동적 로드.
+    모든 step 폴더가 'main.py'/'migrator.py'라는 동일 파일명을 쓰므로,
+    이전 step에서 캐시된 'migrator' 모듈을 매번 정리해야 충돌이 안 남.
+    """
+    base_dir = os.path.join(os.path.dirname(__file__), folder_name)
+    sys.modules.pop("migrator", None)
+
+    sys.path.insert(0, base_dir)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"step_{step_no.replace('-', '_')}_main",
+            os.path.join(base_dir, "main.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(base_dir)
+    return module
+
+
+def _load_all_configs() -> dict:
+    configs = {}
+    for step_no, path in CONFIG_PATHS.items():
+        with open(path, "r", encoding="utf-8") as f:
+            configs[step_no] = yaml.safe_load(f)
+    return configs
+
+
+def main():
+    db = DBConnectionManager("config/config_db.yaml")
+    result_repo = ResultRepository(db)
+    ve = VerifyEngine(db)
+    run_mgr = RunManager(result_repo)
+
+    args = run_mgr.parse_args()
+    run_id = run_mgr.resolve(args)
+
+    logger = MigrationLogger(db.config.get("log_dir", "./logs"), prefix="main")
+    printer = ConsolePrinter()
+
+    printer.print_program_header(run_id, run_mgr.mode)
+    logger.log_run_header(run_id, run_mgr.mode)
+
+    recovered = result_repo.recover_stale_running(
+        run_id, threshold_minutes=db.zombie_threshold_minutes
+    )
+    if recovered:
+        printer.print_warning(f"이전 RUN의 RUNNING 레코드 {recovered}건을 ABORTED로 전환했습니다.")
+
+    all_configs = _load_all_configs()
+
+    success, fail, skip = 0, 0, 0
+    overall_start = datetime.now()
+
+    for step_no, folder_name in STEP_REGISTRY:
+        if run_mgr.should_skip_step(step_no):
+            continue
+
+        module = _load_step_module(step_no, folder_name)
+        try:
+            result = module.run(run_id, db, result_repo, ve, logger, printer)
+        except Exception as e:
+            printer.print_error(f"[STEP {step_no}] 처리 중 예외 발생 — 프로그램을 중단합니다: {e}")
+            fail += 1
+            break
+
+        if result == "PASS":
+            success += 1
+        elif result == "SKIP":
+            skip += 1
+        elif result == "FAIL":
+            fail += 1
+            break
+
+        if run_mgr.mode == "REPROCESS":
+            invalidated = run_mgr.invalidate_direct_dependents(run_id, step_no, all_configs)
+            if invalidated:
+                printer.print_warning(f"직접 의존 단계 STALE 처리: {invalidated}")
+
+    total_elapsed = (datetime.now() - overall_start).total_seconds()
+    total_steps = success + fail + skip
+    log_path = logger.log_summary(run_id, total_steps, success, fail, skip, total_elapsed)
+    printer.print_summary(run_id, total_steps, success, fail, skip, total_elapsed, log_path)
+
+    db.close_all()
+
+
+if __name__ == "__main__":
+    main()
+	
+	
+"""
+Phase2 TO-BE 이관 프로그램 — 실행모드/RUN_ID 관리
+"""
+
+import argparse
+from datetime import datetime
+
+
+class RunManager:
+
+    def __init__(self, result_repository):
+        self.result_repo = result_repository
+        self.run_id = None
+        self.mode = None
+        self.target_step = None   # REPROCESS 모드에서만 사용
+
+    # ══════════════════════════════════════════
+    @staticmethod
+    def generate_run_id() -> str:
+        return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # ══════════════════════════════════════════
+    @staticmethod
+    def parse_args():
+        parser = argparse.ArgumentParser(description="YMS Phase2 TO-BE 이관 프로그램")
+        parser.add_argument(
+            "--mode", required=True, choices=["INIT", "RESUME", "REPROCESS"],
+            help="INIT: 최초 실행(TRUNCATE 포함) / RESUME: 이어서 실행 / REPROCESS: 특정 단계만 재실행"
+        )
+        parser.add_argument(
+            "--run_id", required=False, default=None,
+            help="RESUME/REPROCESS 시 이어갈 RUN_ID. 미지정 시 최근 미완료 RUN_ID 자동 탐색"
+        )
+        parser.add_argument(
+            "--step", required=False, default=None,
+            help="REPROCESS 모드에서 재실행할 STEP_NO (예: 04, 13-1)"
+        )
+        return parser.parse_args()
+
+    # ══════════════════════════════════════════
+    def resolve(self, args) -> str:
+        """
+        args(argparse 결과)를 받아 self.run_id / self.mode / self.target_step 확정.
+        반환값: 최종 확정된 run_id
+        """
+        self.mode = args.mode
+
+        if self.mode == "INIT":
+            self.run_id = args.run_id or self.generate_run_id()
+            self._confirm_init()
+
+        elif self.mode == "RESUME":
+            self.run_id = args.run_id or self._find_latest_incomplete_run_id()
+            if not self.run_id:
+                raise RuntimeError(
+                    "RESUME할 RUN_ID를 찾지 못했습니다. --run_id를 직접 지정하거나 "
+                    "--mode INIT으로 새로 시작하세요."
+                )
+
+        elif self.mode == "REPROCESS":
+            if not args.step:
+                raise ValueError("REPROCESS 모드는 --step 인자가 필수입니다.")
+            self.run_id = args.run_id or self._find_latest_incomplete_run_id()
+            if not self.run_id:
+                raise RuntimeError("REPROCESS할 RUN_ID를 찾지 못했습니다. --run_id를 직접 지정하세요.")
+            self.target_step = args.step
+
+        return self.run_id
+
+    # ══════════════════════════════════════════
+    def _confirm_init(self):
+        print("=" * 60)
+        print(" ⚠️  INIT 모드: TO-BE 테이블을 TRUNCATE합니다.")
+        print(f"     RUN_ID: {self.run_id}")
+        print("=" * 60)
+        answer = input(" 계속하시겠습니까? (yes 입력 시 진행): ").strip().lower()
+        if answer != "yes":
+            print(" 취소되었습니다.")
+            raise SystemExit(0)
+
+    # ══════════════════════════════════════════
+    def _find_latest_incomplete_run_id(self):
+        """
+        MIG2_CUSTOM_DATA_RESULT에서 가장 최근 RUN_ID 중
+        완전히 PASS되지 않은(=FAIL/RUNNING/ABORTED가 남아있는) RUN_ID를 반환.
+        """
+        conn = self.result_repo.db.get_connection("dbaas")
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT RUN_ID FROM (
+                SELECT RUN_ID, MAX(START_TIME) AS LAST_START,
+                       SUM(CASE WHEN MIG_RESULT != 'PASS' THEN 1 ELSE 0 END) AS INCOMPLETE_CNT
+                FROM MATL_RPT.MIG2_CUSTOM_DATA_RESULT
+                GROUP BY RUN_ID
+            )
+            WHERE INCOMPLETE_CNT > 0
+            ORDER BY LAST_START DESC
+            FETCH FIRST 1 ROWS ONLY
+            """
+        )
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+    # ══════════════════════════════════════════
+    def should_skip_step(self, step_no: str) -> bool:
+        """REPROCESS 모드에서 target_step 외 단계는 건너뛸지 여부 판단 (main.py에서 사용)"""
+        if self.mode != "REPROCESS":
+            return False
+        return step_no != self.target_step
+
+    # ══════════════════════════════════════════
+    # 직접 의존 단계 자동 무효화 (1-hop) — 정합성 보호
+    # ══════════════════════════════════════════
+
+    def invalidate_direct_dependents(self, run_id: str, reprocessed_step_no: str, all_step_configs: dict):
+        """
+        REPROCESS로 재실행한 step_no에 depends_on으로 직접 의존하는 단계들의
+        PASS 기록을 STALE로 표시한다. (1-hop만, transitive 전파는 하지 않음)
+
+        all_step_configs: {step_no: config_dict} 형태로 main.py에서 전달
+                           (각 config의 depends_on 리스트를 읽어 역방향 탐색)
+        """
+        direct_dependents = [
+            step_no for step_no, cfg in all_step_configs.items()
+            if reprocessed_step_no in (cfg.get("depends_on") or [])
+        ]
+        if not direct_dependents:
+            return []
+
+        conn = self.result_repo.db.get_connection("dbaas")
+        cursor = conn.cursor()
+        for dep_step in direct_dependents:
+            cursor.execute(
+                """
+                UPDATE MATL_RPT.MIG2_CUSTOM_DATA_RESULT
+                SET MIG_RESULT = 'STALE',
+                    REMARKS = :remarks
+                WHERE RUN_ID = :run_id AND STEP_NO = :step_no AND MIG_RESULT = 'PASS'
+                """,
+                run_id=run_id, step_no=dep_step,
+                remarks=f"STALE: 선행 단계 {reprocessed_step_no} REPROCESS로 인한 자동 무효화"
+            )
+        conn.commit()
+        return direct_dependents	
