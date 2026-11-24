@@ -1,328 +1,460 @@
-"""
-YMS Phase2 TO-BE 이관 프로그램 — 전체 오케스트레이터 (v2.1.0, 갭 이관용)
+step_no: "01"
+step_name: "SPEC_INFO_INSERT"
+source_db: "dbaas"
+target_db: "dbaas"
+source_table: "MIG_MAT_SPEC_INFO"
+target_table: "MAT_SPEC_INFO"
+exec_type: "GAP"
+result_type: "COUNT"
 
-갭 이관(10/30, 11/2) 변경점 — 5년치 main.py 대비:
-  - Step17(ETL_PROCESS)은 운영팀 별도 쿼리이므로 STEP_REGISTRY / CONFIG_PATHS에서 제외
-  - Step23(진행 중/TEMP 코드 선부여: 23-1 MWP_CODE, 23-2 PARAM_CODE)을 맨 마지막에 추가
-  - Step24(INPUT_DIVISION 동기화: 24-1 MST, 24-2 DBaaS MAT_SPEC_INFO/MATL_SUPLRL_MTD)를 Step23 뒤에 추가 (11/16)
-"""
+source_count_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_INFO A
 
-import sys
-import os
-import importlib.util
-from datetime import datetime
-import yaml
+# ── [GAP 신규] ────────────────────────────────────────────
+# PASS/FAIL 판정용 검증 쿼리. 갭 실행에서는 "이번에 넣은 건수 == MIG 전체 건수"
+# 비교가 성립하지 않으므로(이미 들어있던 건 당연히 이번 실행 insert 대상이 아님),
+# "MIG_xxx 전체 중 아직도 MAT_SPEC_INFO에 없는 건수"가 0인지로 판정 기준을 바꿈.
+# 이번 실행이든 이전 실행이든 결과적으로 다 들어가 있으면 PASS.
+gap_check_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_INFO A
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MAT_SPEC_INFO T WHERE T.SPEC_ID = A.SPEC_ID
+  )
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "common"))
+# ── 원칙1: INSERT 컬럼 명시 ────────────────────────────────
+# SELECT 컬럼 순서와 1:1로 매핑되는 컬럼 리스트를 명시해서,
+# 테이블 물리적 컬럼 순서와 무관하게 항상 올바른 컬럼에 값이 들어가도록 함.
+# ※ 아래 컬럼명은 SELECT의 별칭(alias)을 그대로 따온 것이라, MAT_SPEC_INFO 실제
+#   컬럼명과 정확히 일치하는지 DDL 대조 한 번 부탁드립니다 (특히 PROCESS/INPUT_LINE/
+#   X_AXIS/MASS_RND/MATL_SPEC_VALS 등 원본 그대로 옮긴 컬럼들).
+#
+# ── [GAP 수정] ────────────────────────────────────────────
+# NOT EXISTS 가드 추가 (SPEC_ID = MAT_SPEC_INFO PK).
+# - 전체이관(최초 1회, TRUNCATE 직후) 시점: 대상 테이블이 비어 있어 가드에 안 걸림 → 무해
+# - 갭/재실행 시점: MIG_MAT_SPEC_INFO에 4일치가 누적된 뒤 재실행해도, 이미 들어간
+#   SPEC_ID는 제외되고 신규 SPEC_ID만 INSERT됨 (원본은 조건 없어서 PK 충돌로 전체 실패)
+insert_sql: |
+  INSERT INTO MAT_SPEC_INFO (
+      SPEC_ID, MWP_CODE, MAT_CODE, PROCESS, M_TYPE, VENDOR,
+      MATERIAL, GRADE, TYPE, VENDOR_CODE, VENDOR_OMS, INPUT_LINE,
+      X_AXIS, PLANT, MASS_RND, AUTO_JUDGE, JUDGE_AUTH, IQC_AUTO_JUDGE,
+      MATL_SPEC_VALS, PRODCT_OCAP_YN, COA_OCAP_YN, RECRNC_CRITR_DAYS,
+      AUTO_CHG_JUDGE_YN, INPUT_DIVISION, REPRSN_VENDOR_NAME,
+      IQC_DIVISION, IQC_MATL_TYPE, LINE_LIST
+  )
+  SELECT
+      A.SPEC_ID, NULL AS MWP_CODE, A.MAT_CODE, A.PROCESS, A.M_TYPE, A.VENDOR,
+      A.MATERIAL, A.GRADE, A.TYPE, A.VENDOR_CODE, A.VENDOR_OMS, A.INPUT_LINE,
+      A.X_AXIS, A.PLANT, A.MASS_RND, A.AUTO_JUDGE, A.JUDGE_AUTH, A.IQC_AUTO_JUDGE,
+      A.MATL_SPEC_VALS, A.PRODCT_OCAP_YN, A.COA_OCAP_YN, A.RECRNC_CRITR_DAYS,
+      A.AUTO_CHG_JUDGE_YN,
+      'MANUAL' AS INPUT_DIVISION,
+      A.VENDOR AS REPRSN_VENDOR_NAME,
+      CASE WHEN A.PLANT LIKE '%COMMON%' THEN 'MEMORY'
+           WHEN A.PLANT LIKE '%LSI%' THEN 'FOUNDRY'
+           WHEN A.PLANT LIKE '%R&D%' THEN 'RND'
+           ELSE A.PLANT END AS IQC_DIVISION,
+      A.M_TYPE AS IQC_MATL_TYPE,
+      '-' AS LINE_LIST
+  FROM MIG_MAT_SPEC_INFO A
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MAT_SPEC_INFO T
+      WHERE T.SPEC_ID = A.SPEC_ID
+  )
 
-from db_connector import DBConnectionManager
-from result_repository import ResultRepository
-from verify_engine import VerifyEngine
-from logger import MigrationLogger
-from console_printer import ConsolePrinter
-from run_manager import RunManager
+# ── [GAP 추가 2026-11-01] DR 기준 일치: 기존 행 갱신 + 삭제 반영 ───────────────────────
+# 요구사항 변경: MIG_MAT_SPEC_INFO는 DR 기준 전체 재적재 → MAT_SPEC_INFO도 DR과 건수·내용이 일치해야 한다.
+# (INSERT는 NOT EXISTS 때문에 기존 SPEC_ID의 변경/삭제를 반영하지 못함 — Step02와 같은 이슈)
+# 방식: 키 = SPEC_ID. MIG 원본 컬럼이 다르면 UPDATE, MIG에 없는 SPEC_ID는 DELETE.
+# ⚠️ 갱신 제외: MWP_CODE(MERGE가 채번), INPUT_DIVISION('MANUAL'), LINE_LIST('-') — Step01/후속 스텝이 채운 값.
+# ⚠️ 파생 컬럼(IQC_DIVISION←PLANT, REPRSN_VENDOR_NAME←VENDOR, IQC_MATL_TYPE←M_TYPE)은 원본 컬럼이 바뀐 행만 재계산.
+# ⚠️ MAT_CODE/VENDOR가 바뀐 행은 MWP_CODE(조합 기준 채번)가 어긋날 수 있어 별도 점검 쿼리로 건수를 확인할 것.
+# ⚠️ DELETE: 실행 전 MAT_SPEC_INFO 백업 필수. MAT_SPEC_DETAIL 등 하위 테이블에 같은 SPEC_ID가 남아 있으면 안 됨
+#    (Step02의 DELETE가 먼저 실행되어야 하는지 아래 점검 쿼리로 확인). 건수가 delete_max 초과면 파이썬이 중단.
+update_sql: |
+  MERGE INTO MAT_SPEC_INFO T
+  USING MIG_MAT_SPEC_INFO D
+     ON (T.SPEC_ID = D.SPEC_ID)
+  WHEN MATCHED THEN UPDATE SET
+      T.MAT_CODE = D.MAT_CODE, T.PROCESS = D.PROCESS, T.M_TYPE = D.M_TYPE,
+      T.VENDOR = D.VENDOR, T.MATERIAL = D.MATERIAL, T.GRADE = D.GRADE,
+      T.TYPE = D.TYPE, T.VENDOR_CODE = D.VENDOR_CODE, T.VENDOR_OMS = D.VENDOR_OMS,
+      T.INPUT_LINE = D.INPUT_LINE, T.X_AXIS = D.X_AXIS, T.PLANT = D.PLANT,
+      T.MASS_RND = D.MASS_RND, T.AUTO_JUDGE = D.AUTO_JUDGE, T.JUDGE_AUTH = D.JUDGE_AUTH,
+      T.IQC_AUTO_JUDGE = D.IQC_AUTO_JUDGE, T.MATL_SPEC_VALS = D.MATL_SPEC_VALS, T.PRODCT_OCAP_YN = D.PRODCT_OCAP_YN,
+      T.COA_OCAP_YN = D.COA_OCAP_YN, T.RECRNC_CRITR_DAYS = D.RECRNC_CRITR_DAYS, T.AUTO_CHG_JUDGE_YN = D.AUTO_CHG_JUDGE_YN,
+      T.IQC_DIVISION = CASE WHEN DECODE(T.PLANT, D.PLANT, 0, 1) = 1
+                            THEN CASE WHEN D.PLANT LIKE '%COMMON%' THEN 'MEMORY'
+                                      WHEN D.PLANT LIKE '%LSI%' THEN 'FOUNDRY'
+                                      WHEN D.PLANT LIKE '%R&D%' THEN 'RND'
+                                      ELSE D.PLANT END
+                            ELSE T.IQC_DIVISION END,
+      T.REPRSN_VENDOR_NAME = CASE WHEN DECODE(T.VENDOR, D.VENDOR, 0, 1) = 1 THEN D.VENDOR ELSE T.REPRSN_VENDOR_NAME END,
+      T.IQC_MATL_TYPE = CASE WHEN DECODE(T.M_TYPE, D.M_TYPE, 0, 1) = 1 THEN D.M_TYPE ELSE T.IQC_MATL_TYPE END
+  WHERE DECODE(T.MAT_CODE, D.MAT_CODE, 0, 1) = 1 OR DECODE(T.PROCESS, D.PROCESS, 0, 1) = 1 OR DECODE(T.M_TYPE, D.M_TYPE, 0, 1) = 1
+     OR DECODE(T.VENDOR, D.VENDOR, 0, 1) = 1 OR DECODE(T.MATERIAL, D.MATERIAL, 0, 1) = 1 OR DECODE(T.GRADE, D.GRADE, 0, 1) = 1
+     OR DECODE(T.TYPE, D.TYPE, 0, 1) = 1 OR DECODE(T.VENDOR_CODE, D.VENDOR_CODE, 0, 1) = 1 OR DECODE(T.VENDOR_OMS, D.VENDOR_OMS, 0, 1) = 1
+     OR DECODE(T.INPUT_LINE, D.INPUT_LINE, 0, 1) = 1 OR DECODE(T.X_AXIS, D.X_AXIS, 0, 1) = 1 OR DECODE(T.PLANT, D.PLANT, 0, 1) = 1
+     OR DECODE(T.MASS_RND, D.MASS_RND, 0, 1) = 1 OR DECODE(T.AUTO_JUDGE, D.AUTO_JUDGE, 0, 1) = 1 OR DECODE(T.JUDGE_AUTH, D.JUDGE_AUTH, 0, 1) = 1
+     OR DECODE(T.IQC_AUTO_JUDGE, D.IQC_AUTO_JUDGE, 0, 1) = 1 OR DECODE(T.MATL_SPEC_VALS, D.MATL_SPEC_VALS, 0, 1) = 1 OR DECODE(T.PRODCT_OCAP_YN, D.PRODCT_OCAP_YN, 0, 1) = 1
+     OR DECODE(T.COA_OCAP_YN, D.COA_OCAP_YN, 0, 1) = 1 OR DECODE(T.RECRNC_CRITR_DAYS, D.RECRNC_CRITR_DAYS, 0, 1) = 1 OR DECODE(T.AUTO_CHG_JUDGE_YN, D.AUTO_CHG_JUDGE_YN, 0, 1) = 1
 
+# PASS/FAIL 판정용: 갱신 후에도 MIG와 다른 행이 남아있으면 FAIL
+stale_check_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_INFO D
+  JOIN MAT_SPEC_INFO T ON T.SPEC_ID = D.SPEC_ID
+  WHERE DECODE(T.MAT_CODE, D.MAT_CODE, 0, 1) = 1 OR DECODE(T.PROCESS, D.PROCESS, 0, 1) = 1 OR DECODE(T.M_TYPE, D.M_TYPE, 0, 1) = 1
+     OR DECODE(T.VENDOR, D.VENDOR, 0, 1) = 1 OR DECODE(T.MATERIAL, D.MATERIAL, 0, 1) = 1 OR DECODE(T.GRADE, D.GRADE, 0, 1) = 1
+     OR DECODE(T.TYPE, D.TYPE, 0, 1) = 1 OR DECODE(T.VENDOR_CODE, D.VENDOR_CODE, 0, 1) = 1 OR DECODE(T.VENDOR_OMS, D.VENDOR_OMS, 0, 1) = 1
+     OR DECODE(T.INPUT_LINE, D.INPUT_LINE, 0, 1) = 1 OR DECODE(T.X_AXIS, D.X_AXIS, 0, 1) = 1 OR DECODE(T.PLANT, D.PLANT, 0, 1) = 1
+     OR DECODE(T.MASS_RND, D.MASS_RND, 0, 1) = 1 OR DECODE(T.AUTO_JUDGE, D.AUTO_JUDGE, 0, 1) = 1 OR DECODE(T.JUDGE_AUTH, D.JUDGE_AUTH, 0, 1) = 1
+     OR DECODE(T.IQC_AUTO_JUDGE, D.IQC_AUTO_JUDGE, 0, 1) = 1 OR DECODE(T.MATL_SPEC_VALS, D.MATL_SPEC_VALS, 0, 1) = 1 OR DECODE(T.PRODCT_OCAP_YN, D.PRODCT_OCAP_YN, 0, 1) = 1
+     OR DECODE(T.COA_OCAP_YN, D.COA_OCAP_YN, 0, 1) = 1 OR DECODE(T.RECRNC_CRITR_DAYS, D.RECRNC_CRITR_DAYS, 0, 1) = 1 OR DECODE(T.AUTO_CHG_JUDGE_YN, D.AUTO_CHG_JUDGE_YN, 0, 1) = 1
 
-# 순서도 기준 실행 순서
-# v2.1.0 변경사항:
-#   - 19(MATL_MAIN_SPEC_HIST), 20(MATL_SUPLRL_MTD), 21(과거 사명 소급) 추가
-#   - 구 Step14-3(WARNING_HIST_PARAM_CODE_MERGE) → Step22로 번호 변경 + 맨 마지막으로 이동
-#     (Step21이 MWP_CODE를 채워준 뒤에 조인해야 과거 사명 대상까지 PARAM_CODE가 채워짐,
-#      개발팀 검증 과정에서 확정)
-STEP_REGISTRY = [
-    ("01",   "step01_spec_info"),
-    ("02",   "step02_spec_detail"),
-    ("03",   "step03_mwp_code_mst"),
-    ("04",   "step04_spec_info_update"),
-    ("05",   "step05_suplr_ctrl"),
-    ("06",   "step06_sub_critr"),
-    ("07",   "step07_cylinder_mngt"),
-    ("08",   "step08_cylinder_hist"),
-    ("09",   "step09_insp_info"),
-    ("10",   "step10_shipment"),
-    ("11",   "step11_ocap_hist"),
-    ("11-1", "step11_1_warning_hist"),
-    ("12",   "step12_mat_code"),
-    ("13",   "step13_mwp_code_supplement"),
-    ("14-1", "step14_1_main_spec"),
-    ("14-2", "step14_2_spec_detail_update"),
-    ("15",   "step15_retro_scrap_update"),
-    ("16",   "step16_mat_item"),
-    ("18",   "step18_expire_mail_hist"),
-    ("19",   "step19_main_spec_hist"),
-    ("20",   "step20_suplrl_mtd"),
-    ("21",   "step21_vendor_name_hist_mwp_code_backfill"),
-    ("22",   "step22_warning_hist"),
-    # 갭 전용: 반드시 맨 마지막(Step13/14-1/14-2 이후), 운영 SQL 추출 이전
-    ("23",   "step23_temp_param_code"),
-    # 갭 전용: Step23 이후, 운영 SQL 추출 이전. 자리표시 INPUT_DIVISION(MANUAL 등)을 소재표준 번호로 맞춤
-    ("24",   "step24_input_division_sync"),
-]
+delete_max: 200
+delete_count_sql: |
+  SELECT COUNT(*)
+  FROM MAT_SPEC_INFO T
+  WHERE NOT EXISTS (SELECT 1 FROM MIG_MAT_SPEC_INFO D WHERE D.SPEC_ID = T.SPEC_ID)
+delete_sql: |
+  DELETE FROM MAT_SPEC_INFO T
+  WHERE NOT EXISTS (SELECT 1 FROM MIG_MAT_SPEC_INFO D WHERE D.SPEC_ID = T.SPEC_ID)
 
-CONFIG_PATHS = {
-    "01":   "config/config_step01_spec_info.yaml",
-    "02":   "config/config_step02_spec_detail.yaml",
-    "03":   "config/config_step03_mwp_code_mst.yaml",
-    "04":   "config/config_step04_spec_info_update.yaml",
-    "05":   "config/config_step05_suplr_ctrl.yaml",
-    "06":   "config/config_step06_sub_critr.yaml",
-    "07":   "config/config_step07_cylinder.yaml",
-    "08":   "config/config_step08_cylinder_hist.yaml",
-    "09":   "config/config_step09_insp_info.yaml",
-    "10":   "config/config_step10_shipment.yaml",
-    "11":   "config/config_step11_ocap_hist.yaml",
-    "11-1": "config/config_step11_1_warning_hist.yaml",
-    "12":   "config/config_step12_mat_code.yaml",
-    "13":   "config/config_step13_mwp_code_supplement.yaml",
-    "14-1": "config/config_step14_1_main_spec.yaml",
-    "14-2": "config/config_step14_2_spec_detail_update.yaml",
-    "15":   "config/config_step15_retro_scrap_update.yaml",
-    "16":   "config/config_step16_mat_item.yaml",
-    "18":   "config/config_step18_expire_mail_hist.yaml",
-    "19":   "config/config_step19_main_spec_hist.yaml",
-    "20":   "config/config_step20_suplrl_mtd.yaml",
-    "21":   "config/config_step21_vendor_name_hist_mwp_code_backfill.yaml",
-    "22":   "config/config_step22_warning_hist.yaml",
-    "23":   "config/config_step23_temp_param_code.yaml",
-    "24":   "config/config_step24_input_division.yaml",
-}
+# MWP_CODE 채번 MERGE
+# ── 개발팀 의견 반영 (박민호 차장, 2026-08) ──────────────────
+# 7월말 반려됐던 WHERE절 추가를, MAT_SPEC_INFO 전체 모수에는 영향 없이
+# "MWP_CODE 채번 시점"에만 적용. 즉 insert_sql은 그대로 두고, 여기 merge_sql에만
+# 정제 대상 제외 SPEC_ID(엑셀로 정리된 중복/오류 건) 90건을 추가함. (원본 그대로 유지)
+#
+# ── [GAP 수정] ────────────────────────────────────────────
+# 원본은 매 실행마다 "대표행(MAT_CODE+VENDOR당 MAX SPEC_ID 1건) 전체"를 대상으로
+# ROW_NUMBER()를 처음부터 다시 매김. 갭 적재로 같은 MAT_CODE에 신규 VENDOR가
+# 추가되면, 정렬 순서가 바뀌면서 "이미 채번된 기존 행의 번호를 신규 행이 가로채는"
+# 충돌이 발생할 수 있음 (가드 조건만 추가해도 막지 못하는 문제 — 기존 행은 보존되지만
+# 신규 행이 기존 행과 같은 번호를 중복으로 받게 됨).
+#
+# 해결: 이미 MWP_CODE가 채번된 행은 번호 재계산 대상에서 완전히 제외하고,
+# MAT_CODE별 "기존 채번 중 최대 순번(MAX_SEQ)"을 조회해서, 신규(MWP_CODE IS NULL)
+# 행만 그 다음 번호부터 ROW_NUMBER()를 매김.
+# - 완전히 새로운 MAT_CODE(기존 채번 없음): MAX_SEQ=0 → 1번부터 시작 (원본과 동일 결과)
+# - 기존 MAT_CODE에 신규 VENDOR 추가: 기존 행 번호는 전혀 재계산되지 않고,
+#   신규 행만 MAX_SEQ+1, +2... 로 이어서 채번됨 → 충돌 불가능
+# ── [GAP 변경 3] (2026-10-14) MWP MST 코드 반영 ────────────────────────────
+# Step13(폐기 007 스펙 보정)은 MATL_MWP_CODE_MST에만 코드를 만들고 MAT_SPEC_INFO에는 넣지 않는다.
+# 갭 Step01이 MAT_SPEC_INFO만 보고 채번하면 (a) 같은 MAT_CODE의 신규 업체가 Step13 코드와 같은 번호를
+# 받아 Step03-1에서 'PK 이미 존재'로 조용히 스킵되거나 (b) 007에서 복원된 조합이 두 번째 코드를 받는다.
+# → migrator가 MERGE 직전에 MWP MST를 DBaaS 임시 테이블(TEMP_GAP_MST_CODES)로 복사하고,
+#   위 merge_sql이 그 테이블을 번호 기준과 승계 기준으로 함께 본다. MERGE 후 임시 테이블은 삭제.
+mst_temp_table: "TEMP_GAP_MST_CODES"
+mst_select_sql: |
+  SELECT MWP_CODE, MATL_CODE, VENDOR_ID FROM MATL_MWP_CODE_MST
+mst_temp_ddl: |
+  CREATE TABLE TEMP_GAP_MST_CODES (
+      MWP_CODE  VARCHAR2(100),
+      MATL_CODE VARCHAR2(100),
+      VENDOR_ID VARCHAR2(100)
+  )
+mst_insert_sql: |
+  INSERT INTO TEMP_GAP_MST_CODES (MWP_CODE, MATL_CODE, VENDOR_ID)
+  VALUES (:MWP_CODE, :MATL_CODE, :VENDOR_ID)
 
-
-def _load_step_module(step_no: str, folder_name: str):
-    """
-    각 stepXX/main.py를 동적 로드.
-    모든 step 폴더가 'main.py'/'migrator.py'라는 동일 파일명을 쓰므로,
-    이전 step에서 캐시된 'migrator' 모듈을 매번 정리해야 충돌이 안 남.
-    """
-    base_dir = os.path.join(os.path.dirname(__file__), folder_name)
-    sys.modules.pop("migrator", None)
-
-    sys.path.insert(0, base_dir)
-    try:
-        spec = importlib.util.spec_from_file_location(
-            f"step_{step_no.replace('-', '_')}_main",
-            os.path.join(base_dir, "main.py")
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    finally:
-        sys.path.remove(base_dir)
-    return module
-
-
-def _load_all_configs() -> dict:
-    configs = {}
-    for step_no, path in CONFIG_PATHS.items():
-        with open(path, "r", encoding="utf-8") as f:
-            configs[step_no] = yaml.safe_load(f)
-    return configs
-
-
-def main():
-    db = DBConnectionManager("config/config_db.yaml")
-    result_repo = ResultRepository(db)
-    ve = VerifyEngine(db)
-    run_mgr = RunManager(result_repo)
-
-    args = run_mgr.parse_args()
-    run_id = run_mgr.resolve(args)
-
-    logger = MigrationLogger(db.config.get("log_dir", "./logs"), prefix="main")
-    printer = ConsolePrinter()
-
-    printer.print_program_header(run_id, run_mgr.mode)
-    logger.log_run_header(run_id, run_mgr.mode)
-
-    recovered = result_repo.recover_stale_running(
-        run_id, threshold_minutes=db.zombie_threshold_minutes
-    )
-    if recovered:
-        printer.print_warning(f"이전 RUN의 RUNNING 레코드 {recovered}건을 ABORTED로 전환했습니다.")
-
-    all_configs = _load_all_configs()
-
-    success, fail, skip = 0, 0, 0
-    overall_start = datetime.now()
-
-    for step_no, folder_name in STEP_REGISTRY:
-        if run_mgr.should_skip_step(step_no):
-            continue
-
-        module = _load_step_module(step_no, folder_name)
-        try:
-            result = module.run(run_id, db, result_repo, ve, logger, printer)
-        except Exception as e:
-            printer.print_error(f"[STEP {step_no}] 처리 중 예외 발생 — 프로그램을 중단합니다: {e}")
-            fail += 1
-            break
-
-        if result == "PASS":
-            success += 1
-        elif result == "SKIP":
-            skip += 1
-        elif result == "FAIL":
-            fail += 1
-            break
-
-        if run_mgr.mode == "REPROCESS":
-            invalidated = run_mgr.invalidate_direct_dependents(run_id, step_no, all_configs)
-            if invalidated:
-                printer.print_warning(f"직접 의존 단계 STALE 처리: {invalidated}")
-
-    total_elapsed = (datetime.now() - overall_start).total_seconds()
-    total_steps = success + fail + skip
-    log_path = logger.log_summary(run_id, total_steps, success, fail, skip, total_elapsed)
-    printer.print_summary(run_id, total_steps, success, fail, skip, total_elapsed, log_path)
-
-    db.close_all()
-
-
-if __name__ == "__main__":
-    main()
-	
-	
-"""
-Phase2 TO-BE 이관 프로그램 — 실행모드/RUN_ID 관리
-"""
-
-import argparse
-from datetime import datetime
-
-
-class RunManager:
-
-    def __init__(self, result_repository):
-        self.result_repo = result_repository
-        self.run_id = None
-        self.mode = None
-        self.target_step = None   # REPROCESS 모드에서만 사용
-
-    # ══════════════════════════════════════════
-    @staticmethod
-    def generate_run_id() -> str:
-        return datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    # ══════════════════════════════════════════
-    @staticmethod
-    def parse_args():
-        parser = argparse.ArgumentParser(description="YMS Phase2 TO-BE 이관 프로그램")
-        parser.add_argument(
-            "--mode", required=True, choices=["INIT", "RESUME", "REPROCESS"],
-            help="INIT: 최초 실행(TRUNCATE 포함) / RESUME: 이어서 실행 / REPROCESS: 특정 단계만 재실행"
-        )
-        parser.add_argument(
-            "--run_id", required=False, default=None,
-            help="RESUME/REPROCESS 시 이어갈 RUN_ID. 미지정 시 최근 미완료 RUN_ID 자동 탐색"
-        )
-        parser.add_argument(
-            "--step", required=False, default=None,
-            help="REPROCESS 모드에서 재실행할 STEP_NO (예: 04, 13-1)"
-        )
-        return parser.parse_args()
-
-    # ══════════════════════════════════════════
-    def resolve(self, args) -> str:
-        """
-        args(argparse 결과)를 받아 self.run_id / self.mode / self.target_step 확정.
-        반환값: 최종 확정된 run_id
-        """
-        self.mode = args.mode
-
-        if self.mode == "INIT":
-            self.run_id = args.run_id or self.generate_run_id()
-            self._confirm_init()
-
-        elif self.mode == "RESUME":
-            self.run_id = args.run_id or self._find_latest_incomplete_run_id()
-            if not self.run_id:
-                raise RuntimeError(
-                    "RESUME할 RUN_ID를 찾지 못했습니다. --run_id를 직접 지정하거나 "
-                    "--mode INIT으로 새로 시작하세요."
-                )
-
-        elif self.mode == "REPROCESS":
-            if not args.step:
-                raise ValueError("REPROCESS 모드는 --step 인자가 필수입니다.")
-            self.run_id = args.run_id or self._find_latest_incomplete_run_id()
-            if not self.run_id:
-                raise RuntimeError("REPROCESS할 RUN_ID를 찾지 못했습니다. --run_id를 직접 지정하세요.")
-            self.target_step = args.step
-
-        return self.run_id
-
-    # ══════════════════════════════════════════
-    def _confirm_init(self):
-        print("=" * 60)
-        print(" ⚠️  INIT 모드: TO-BE 테이블을 TRUNCATE합니다.")
-        print(f"     RUN_ID: {self.run_id}")
-        print("=" * 60)
-        answer = input(" 계속하시겠습니까? (yes 입력 시 진행): ").strip().lower()
-        if answer != "yes":
-            print(" 취소되었습니다.")
-            raise SystemExit(0)
-
-    # ══════════════════════════════════════════
-    def _find_latest_incomplete_run_id(self):
-        """
-        MIG2_CUSTOM_DATA_RESULT에서 가장 최근 RUN_ID 중
-        완전히 PASS되지 않은(=FAIL/RUNNING/ABORTED가 남아있는) RUN_ID를 반환.
-        """
-        conn = self.result_repo.db.get_connection("dbaas")
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT RUN_ID FROM (
-                SELECT RUN_ID, MAX(START_TIME) AS LAST_START,
-                       SUM(CASE WHEN MIG_RESULT != 'PASS' THEN 1 ELSE 0 END) AS INCOMPLETE_CNT
-                FROM MATL_RPT.MIG2_CUSTOM_DATA_RESULT
-                GROUP BY RUN_ID
+# ── [GAP 변경 2] (2026-10-13 전체 재검토) ─────────────────────
+# ① 기존 (MAT_CODE, VENDOR)에 신규 SPEC_ID(개정)가 들어온 경우, 기존에는 대표행으로 잡혀
+#    MAT_CODE_NNN+1 이라는 "새 코드"를 받았음 → 같은 소재/업체가 코드 2개가 되고,
+#    Step03-1은 UK1(MATL_CODE+VENDOR_ID)로 이를 건너뛰므로 MAT_SPEC_INFO에만 고아 코드가 남음.
+#    → 조합에 기존 코드가 있으면 그 코드를 승계(개발팀 요구: 개정되어도 동일 MWP_CODE)
+# ② existing_max의 TO_NUMBER는 MWP_CODE='-'(10/27 채번 제외 행) 가 있으면 ORA-01722 → 숫자 접미사만 변환
+# ── [GAP 변경 4] (2026-10-28) 1차 이관 후 개발팀 검증: 제외 목록 때문에 미채번된 SPEC_ID 5건 ──
+# 제외 목록(NOT IN)에 있는 SPEC_ID 는 (MAT_CODE, VENDOR) 대표행이 될 수 없다. 같은 조합의 SPEC_ID 가 전부 목록에
+# 있으면 그 조합은 코드를 한 건도 못 받는다. 개발팀이 지정한 5건만 목록에서 제외한다 (90건 → 85건). 나머지 85건은 그대로 둔다.
+#   - 0204-003815 / ADEKA   : 207694, 211048 → 적용중인 최신 1건(211048)만 채번 (코드는 조합당 최신 SPEC_ID 에 붙음)
+#   - 0207-001192 / SPECTRA : 544505, 623707 → 적용중인 최신 1건(623707)만 채번
+#   - CWF0-009999 / NAUTA   : 720412 → 채번 (VENDOR_CODE 가 NULL 이므로 03-1 MST / 20 SUPLRL_MTD 의 VENDOR_ID 처리 주의)
+#   최종 채번 3건 (211048, 623707, 720412). 207694, 544505 는 오래된 개정이라 NULL 유지가 정상이다.
+#   ※ 적용중인 쪽이 SPEC_ID 가 더 큰 쪽이라는 전제다. 반대이면 작은 쪽만 목록에서 빼야 한다.
+# 이 SPEC_ID 들이 코드를 받은 뒤, 이미 들어간 하위 이력(MAT_SHIPMENT 등)의 MWP_CODE NULL 행은 이 스텝이 채우지 않는다(별도 백필).
+merge_sql: |
+  MERGE INTO MAT_SPEC_INFO A
+  USING (
+      WITH candidate AS (
+          SELECT A.SPEC_ID AS RID, A.MAT_CODE, A.VENDOR, A.VENDOR_CODE, A.MWP_CODE AS CUR_MWP_CODE
+          FROM MAT_SPEC_INFO A
+          WHERE A.SPEC_ID = (
+                    SELECT MAX(SPEC_ID)
+                     FROM MIG_MAT_SPEC_INFO B
+                    WHERE A.MAT_CODE = B.MAT_CODE
+                    AND A.VENDOR = B.VENDOR
+                     -- MIG_MAT_SPEC_INFO 엑셀로 정리해주신 중복/오류 데이터 제외 (개발팀 제공 목록 그대로)
+                    AND SPEC_ID NOT IN ('216684','216685','605829','715913','747415','739111','756711'
+                                        ,'589505','207042','211359','639471','639559','723011','605834','559606','591207','644732'
+                                        ,'644744','640511','644747','644743','640611','644748','658524','658520','658522','70822','214284'
+                                        ,'214264','214285','214261','214267','214286','214254','214287','214257','214288','214255','214289'
+                                        ,'214290','214258','214291','214256','214292','214266','214265','214293','214294','214268','214295'
+                                        ,'214262','214260','214296','213802','214297','214259','214298','214299','214253','214300','214263'
+                                        ,'214301','214250','214252','214302','213803','218648','218652','213804','214305','213786','215077'
+                                        ,'215079','215081','215083','539411','215091','506004','506202','539405','215085','216683'
+                                        ,'210121','210135','708227'
+                                        )
+                     AND MAT_CODE IS NOT NULL
+                    AND VENDOR IS NOT NULL
+                    AND B.M_TYPE NOT IN ('WAFER300' , 'WAFER_CARRIER')
+                  )
+      ),
+      existing_max AS (
+          -- MAT_CODE별로 이미 채번된 MWP_CODE 중 최대 순번(접미사 3자리) 조회
+          -- [GAP 변경 2] 10/27 본 이관에서 채번 제외된 행의 MWP_CODE는 '-'로 남아 있을 수 있음.
+          --   '-'를 TO_NUMBER 하면 ORA-01722 → '_숫자' 형식인 것만 숫자로 변환(나머지는 무시)
+          -- [GAP 변경 3] MAT_SPEC_INFO 뿐 아니라 MWP의 MATL_MWP_CODE_MST(TEMP_GAP_MST_CODES)도 포함.
+          --   Step13이 폐기(007) 스펙용으로 MST에만 만든 코드는 MAT_SPEC_INFO에 없어서,
+          --   빠뜨리면 신규 업체가 같은 번호를 받아 PK 충돌이 Step03-1에서 조용히 스킵된다.
+          SELECT MAT_CODE, MAX(SEQ) AS MAX_SEQ
+          FROM (
+              SELECT MAT_CODE,
+                     CASE WHEN REGEXP_LIKE(MWP_CODE, '_[0-9]+$')
+                          THEN TO_NUMBER(SUBSTR(MWP_CODE, INSTR(MWP_CODE,'_',-1)+1)) END AS SEQ
+              FROM MAT_SPEC_INFO
+              WHERE MWP_CODE IS NOT NULL
+              UNION ALL
+              SELECT MATL_CODE AS MAT_CODE,
+                     CASE WHEN REGEXP_LIKE(MWP_CODE, '_[0-9]+$')
+                          THEN TO_NUMBER(SUBSTR(MWP_CODE, INSTR(MWP_CODE,'_',-1)+1)) END AS SEQ
+              FROM TEMP_GAP_MST_CODES
+              WHERE MWP_CODE IS NOT NULL
+          )
+          GROUP BY MAT_CODE
+      ),
+      combo_code AS (
+          -- [GAP 변경 2] (MAT_CODE, VENDOR) 조합에 이미 부여된 코드 (10/27 또는 이전 갭 회차)
+          SELECT MAT_CODE, VENDOR, MIN(MWP_CODE) AS EXIST_CODE
+          FROM MAT_SPEC_INFO
+          WHERE MWP_CODE IS NOT NULL AND MWP_CODE != '-'
+          GROUP BY MAT_CODE, VENDOR
+      ),
+      mst_combo AS (
+          -- [GAP 변경 3] MWP MST에만 있는 (MATL_CODE, VENDOR_ID) 조합의 코드
+          SELECT MATL_CODE AS MAT_CODE, VENDOR_ID, MIN(MWP_CODE) AS EXIST_CODE
+          FROM TEMP_GAP_MST_CODES
+          GROUP BY MATL_CODE, VENDOR_ID
+      ),
+      new_rank AS (
+          -- 아직 채번 안 된(MWP_CODE IS NULL) 신규 후보 중, 조합에 기존 코드가 없는 것만
+          -- MAT_CODE 파티션 내에서 순번 매김
+          SELECT c.RID, c.MAT_CODE,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY c.MAT_CODE ORDER BY
+                         CASE WHEN REGEXP_LIKE(c.VENDOR, '^[A-Za-z]') THEN 1
+                              WHEN REGEXP_LIKE(c.VENDOR, '^[가-힣]') THEN 2
+                              WHEN REGEXP_LIKE(c.VENDOR, '^[0-9]') THEN 3
+                              ELSE 4 END,
+                         c.VENDOR ASC
+                 ) AS RN
+          FROM candidate c
+          WHERE c.CUR_MWP_CODE IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM combo_code cc
+                WHERE cc.MAT_CODE = c.MAT_CODE AND cc.VENDOR = c.VENDOR
             )
-            WHERE INCOMPLETE_CNT > 0
-            ORDER BY LAST_START DESC
-            FETCH FIRST 1 ROWS ONLY
-            """
-        )
-        row = cursor.fetchone()
-        return row[0] if row else None
-
-    # ══════════════════════════════════════════
-    def should_skip_step(self, step_no: str) -> bool:
-        """REPROCESS 모드에서 target_step 외 단계는 건너뛸지 여부 판단 (main.py에서 사용)"""
-        if self.mode != "REPROCESS":
-            return False
-        return step_no != self.target_step
-
-    # ══════════════════════════════════════════
-    # 직접 의존 단계 자동 무효화 (1-hop) — 정합성 보호
-    # ══════════════════════════════════════════
-
-    def invalidate_direct_dependents(self, run_id: str, reprocessed_step_no: str, all_step_configs: dict):
-        """
-        REPROCESS로 재실행한 step_no에 depends_on으로 직접 의존하는 단계들의
-        PASS 기록을 STALE로 표시한다. (1-hop만, transitive 전파는 하지 않음)
-
-        all_step_configs: {step_no: config_dict} 형태로 main.py에서 전달
-                           (각 config의 depends_on 리스트를 읽어 역방향 탐색)
-        """
-        direct_dependents = [
-            step_no for step_no, cfg in all_step_configs.items()
-            if reprocessed_step_no in (cfg.get("depends_on") or [])
-        ]
-        if not direct_dependents:
-            return []
-
-        conn = self.result_repo.db.get_connection("dbaas")
-        cursor = conn.cursor()
-        for dep_step in direct_dependents:
-            cursor.execute(
-                """
-                UPDATE MATL_RPT.MIG2_CUSTOM_DATA_RESULT
-                SET MIG_RESULT = 'STALE',
-                    REMARKS = :remarks
-                WHERE RUN_ID = :run_id AND STEP_NO = :step_no AND MIG_RESULT = 'PASS'
-                """,
-                run_id=run_id, step_no=dep_step,
-                remarks=f"STALE: 선행 단계 {reprocessed_step_no} REPROCESS로 인한 자동 무효화"
+            AND NOT EXISTS (
+                SELECT 1 FROM mst_combo mc
+                WHERE mc.MAT_CODE = c.MAT_CODE AND mc.VENDOR_ID = c.VENDOR_CODE
             )
-        conn.commit()
-        return direct_dependents	
+      )
+      SELECT n.RID,
+             n.MAT_CODE || '_' || LPAD(NVL(e.MAX_SEQ,0) + n.RN, 3, '0') AS NEW_MWP_CODE
+      FROM new_rank n
+      LEFT JOIN existing_max e ON e.MAT_CODE = n.MAT_CODE
+      UNION ALL
+      -- [GAP 변경 2] 이미 코드가 있는 (MAT_CODE, VENDOR)의 신규 SPEC_ID(개정)는 새 번호를 따지 않고 기존 코드를 승계
+      SELECT c.RID, cc.EXIST_CODE
+      FROM candidate c
+      INNER JOIN combo_code cc ON cc.MAT_CODE = c.MAT_CODE AND cc.VENDOR = c.VENDOR
+      WHERE c.CUR_MWP_CODE IS NULL
+      UNION ALL
+      -- [GAP 변경 3] MAT_SPEC_INFO에는 없고 MWP MST에만 있는 조합(Step13 생성 등)은 MST의 코드를 승계
+      SELECT c.RID, mc.EXIST_CODE
+      FROM candidate c
+      INNER JOIN mst_combo mc ON mc.MAT_CODE = c.MAT_CODE AND mc.VENDOR_ID = c.VENDOR_CODE
+      WHERE c.CUR_MWP_CODE IS NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM combo_code cc
+            WHERE cc.MAT_CODE = c.MAT_CODE AND cc.VENDOR = c.VENDOR
+        )
+  ) B
+  ON (
+      A.SPEC_ID = B.RID
+  )
+  WHEN MATCHED THEN
+  UPDATE SET
+      A.MWP_CODE = B.NEW_MWP_CODE
+  WHERE A.MWP_CODE IS NULL
+  
+  
+step_no: "02"
+step_name: "SPEC_DETAIL_INSERT"
+source_db: "dbaas"
+target_db: "dbaas"
+source_table: "MIG_MAT_SPEC_DETAIL"
+target_table: "MAT_SPEC_DETAIL"
+exec_type: "GAP"
+result_type: "COUNT"
+
+source_count_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_DETAIL D
+
+# ── [GAP 신규] ────────────────────────────────────────────
+# PASS/FAIL 판정용. "이번에 넣은 건수 == MIG 전체 건수" 비교 대신
+# "MIG_xxx 전체 중 아직 MAT_SPEC_DETAIL에 없는 건수"가 0인지로 판정.
+# ⚠️ MAT_SPEC_DETAIL은 PK/UK가 명확히 확정된 적이 없는 테이블입니다(DA 확인 필요
+#   항목으로 남아있던 부분). 이 테이블은 통상 "SPEC_ID당 여러 PARAMETER"로 구성되는
+#   구조로 보여서, 업무키를 (SPEC_ID, PARAMETER)로 가정했습니다 — 틀렸으면 꼭
+#   알려주세요 (예: PARAMETER가 같은 값으로 중복될 수 있는 구조라면 다른 컬럼을
+#   추가해야 합니다).
+gap_check_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_DETAIL D
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MAT_SPEC_DETAIL T
+      WHERE T.SPEC_ID = D.SPEC_ID
+      AND   NVL(T.PARAMETER,'~') = NVL(D.PARAMETER,'~')
+  )
+
+# ── [GAP 추가 2026-11-01] 기존 행 갱신(UPDATE) ───────────────────────────
+# 배경: INSERT는 NOT EXISTS 가드 때문에 이미 MAT_SPEC_DETAIL에 있는 (SPEC_ID,PARAMETER)는
+# 건너뛴다. 10/27 이관 이후 DR에서 수정된 기존 행(예: SPEC_ID=616805, MIG 10/26 vs
+# MAT_SPEC_DETAIL 7월)은 MIG_MAT_SPEC_DETAIL에만 새 값이 있고 MAT_SPEC_DETAIL로 오지 않았다
+# (2026-11-01 확인: 6,076건, 양쪽 (SPEC_ID,PARAMETER) 중복 0건).
+# 방식: [11/01 2차] MIG와 UPDATE_TIME 또는 규격값(LSL~UNIT)이 다른 행을 갱신. 키 = (SPEC_ID, PARAMETER).
+# ⚠️ 갱신 제외 컬럼: SPEC_NO_ID, PARAM_CODE, OCAP_YN, WARNING_MAIL_YN (Step 14-1/14-2가 확정),
+#    PARA_COA (14-2가 PLANT/명명 규칙으로 변환해 저장한 값 — MIG 원본값으로 덮으면 안 됨).
+update_sql: |
+  MERGE INTO MAT_SPEC_DETAIL T
+  USING MIG_MAT_SPEC_DETAIL D
+     ON (T.SPEC_ID = D.SPEC_ID AND NVL(T.PARAMETER,'~') = NVL(D.PARAMETER,'~'))
+  WHEN MATCHED THEN UPDATE SET
+      T.LSL = D.LSL, T.TARGET = D.TARGET, T.USL = D.USL, T.LCL = D.LCL, T.UCL = D.UCL,
+      T.UWL = D.UWL, T.LWL = D.LWL, T.DME_UCL = D.DME_UCL, T.DME_LCL = D.DME_LCL, T.CL = D.CL,
+      T.UNIT = D.UNIT, T.CHART_TYPE = D.CHART_TYPE, T.GRP = D.GRP,
+      T.SUBITEM_AVG = D.SUBITEM_AVG, T.SUBITEM_STD = D.SUBITEM_STD, T.SUBITEM_N = D.SUBITEM_N,
+      T.SOURCE_SYS = D.SOURCE_SYS, T.SUB_CHART = D.SUB_CHART, T.SENSIBILITY = D.SENSIBILITY,
+      T.EWMA_LCL = D.EWMA_LCL, T.EWMA_UCL = D.EWMA_UCL, T.EWMA_PERIOD = D.EWMA_PERIOD,
+      T.SPC_RULE1 = D.SPC_RULE1, T.SPC_RULE2 = D.SPC_RULE2, T.SPC_RULE3 = D.SPC_RULE3,
+      T.SPC_RULE4 = D.SPC_RULE4, T.SPC_RULE5 = D.SPC_RULE5, T.SPC_RULE6 = D.SPC_RULE6,
+      T.SPC_RULE7 = D.SPC_RULE7, T.SPC_RULE8 = D.SPC_RULE8,
+      T.CONTROL_PERIOD = D.CONTROL_PERIOD, T.CONTROL_TYPE = D.CONTROL_TYPE,
+      T.UP_USERID = D.UP_USERID, T.UP_NAME = D.UP_NAME, T.UPDATE_TIME = D.UPDATE_TIME,
+      T.DETECTION_LIMIT = D.DETECTION_LIMIT, T.BLANK_PARAM_OCAP_YN = D.BLANK_PARAM_OCAP_YN
+  WHERE DECODE(T.UPDATE_TIME, D.UPDATE_TIME, 0, 1) = 1
+     OR DECODE(T.LSL, D.LSL, 0, 1) = 1 OR DECODE(T.TARGET, D.TARGET, 0, 1) = 1
+     OR DECODE(T.USL, D.USL, 0, 1) = 1 OR DECODE(T.LCL, D.LCL, 0, 1) = 1
+     OR DECODE(T.UCL, D.UCL, 0, 1) = 1 OR DECODE(T.UWL, D.UWL, 0, 1) = 1
+     OR DECODE(T.LWL, D.LWL, 0, 1) = 1 OR DECODE(T.UNIT, D.UNIT, 0, 1) = 1
+
+# PASS/FAIL 판정용: 갱신 후에도 MIG와 다른 행이 남아있으면 FAIL
+stale_check_sql: |
+  SELECT COUNT(*)
+  FROM MIG_MAT_SPEC_DETAIL D
+  JOIN MAT_SPEC_DETAIL T
+    ON T.SPEC_ID = D.SPEC_ID AND NVL(T.PARAMETER,'~') = NVL(D.PARAMETER,'~')
+  WHERE DECODE(T.UPDATE_TIME, D.UPDATE_TIME, 0, 1) = 1
+     OR DECODE(T.LSL, D.LSL, 0, 1) = 1 OR DECODE(T.TARGET, D.TARGET, 0, 1) = 1
+     OR DECODE(T.USL, D.USL, 0, 1) = 1 OR DECODE(T.LCL, D.LCL, 0, 1) = 1
+     OR DECODE(T.UCL, D.UCL, 0, 1) = 1 OR DECODE(T.UWL, D.UWL, 0, 1) = 1
+     OR DECODE(T.LWL, D.LWL, 0, 1) = 1 OR DECODE(T.UNIT, D.UNIT, 0, 1) = 1
+
+# ── [GAP 추가 2026-11-01 2차] 삭제 반영 ─────────────────────────────────────
+# 요구사항 변경: MIG_MAT_SPEC_DETAIL은 DR 기준 전체 재적재 → MAT_SPEC_DETAIL도 DR과 건수·내용이
+# 일치해야 한다. DR에서 삭제(적용중→폐기 등)된 (SPEC_ID,PARAMETER)는 MAT에서도 삭제.
+# 2026-11-01 확인: 삭제 대상 70건(그중 PARAM_CODE 보유 18건), MIG에만 있는 행 0건.
+# ⚠️ 실행 전 MAT_SPEC_DETAIL 백업 필수. 삭제 건수가 delete_max 초과면 파이썬이 중단(MIG 적재 불완전 방지).
+delete_max: 1000
+delete_count_sql: |
+  SELECT COUNT(*)
+  FROM MAT_SPEC_DETAIL T
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MIG_MAT_SPEC_DETAIL D
+      WHERE D.SPEC_ID = T.SPEC_ID
+      AND   NVL(D.PARAMETER,'~') = NVL(T.PARAMETER,'~')
+  )
+delete_sql: |
+  DELETE FROM MAT_SPEC_DETAIL T
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MIG_MAT_SPEC_DETAIL D
+      WHERE D.SPEC_ID = T.SPEC_ID
+      AND   NVL(D.PARAMETER,'~') = NVL(T.PARAMETER,'~')
+  )
+
+# ── 원칙1: INSERT 컬럼 명시 ────────────────────────────────
+# ※ 아래 컬럼명은 SELECT 결과 그대로/별칭을 따온 것이라, MAT_SPEC_DETAIL 실제
+#   컬럼명과 정확히 일치하는지 DDL 대조 한 번 부탁드립니다.
+#
+# ── [GAP 수정] ────────────────────────────────────────────
+# NOT EXISTS 가드 추가 — (SPEC_ID, PARAMETER) 업무키 기준 (위 참고 동일).
+# 전체이관(최초 1회, TRUNCATE 직후) 땐 대상 테이블이 비어있어 무해, 갭 때는
+# 신규(SPEC_ID,PARAMETER) 조합만 INSERT됨.
+insert_sql: |
+  INSERT INTO MAT_SPEC_DETAIL (
+      SPEC_ID, PARAMETER, LSL, TARGET, USL, LCL, UCL, UWL, LWL,
+      DME_UCL, DME_LCL, CL, UNIT, PARA_COA, CHART_TYPE, GRP,
+      SUBITEM_AVG, SUBITEM_STD, SUBITEM_N, SOURCE_SYS, SUB_CHART,
+      SENSIBILITY, EWMA_LCL, EWMA_UCL, EWMA_PERIOD,
+      SPC_RULE1, SPC_RULE2, SPC_RULE3, SPC_RULE4,
+      SPC_RULE5, SPC_RULE6, SPC_RULE7, SPC_RULE8,
+      CONTROL_PERIOD, CONTROL_TYPE, UP_USERID, UP_NAME, UPDATE_TIME,
+      DETECTION_LIMIT, BLANK_PARAM_OCAP_YN,
+      SPEC_NO_ID, PARAM_CODE, OCAP_YN, WARNING_MAIL_YN
+  )
+  SELECT
+        D.SPEC_ID
+      , D.PARAMETER
+      , D.LSL
+      , D.TARGET
+      , D.USL
+      , D.LCL
+      , D.UCL
+      , D.UWL
+      , D.LWL
+      , D.DME_UCL
+      , D.DME_LCL
+      , D.CL
+      , D.UNIT
+      , D.PARA_COA
+      , D.CHART_TYPE
+      , D.GRP
+      , D.SUBITEM_AVG
+      , D.SUBITEM_STD
+      , D.SUBITEM_N
+      , D.SOURCE_SYS
+      , D.SUB_CHART
+      , D.SENSIBILITY
+      , D.EWMA_LCL
+      , D.EWMA_UCL
+      , D.EWMA_PERIOD
+      , D.SPC_RULE1
+      , D.SPC_RULE2
+      , D.SPC_RULE3
+      , D.SPC_RULE4
+      , D.SPC_RULE5
+      , D.SPC_RULE6
+      , D.SPC_RULE7
+      , D.SPC_RULE8
+      , D.CONTROL_PERIOD
+      , D.CONTROL_TYPE
+      , D.UP_USERID
+      , D.UP_NAME
+      , D.UPDATE_TIME
+      , D.DETECTION_LIMIT
+      , D.BLANK_PARAM_OCAP_YN
+      , '' AS SPEC_NO_ID
+      , '' AS PARAM_CODE
+      , '' AS OCAP_YN
+      , '' AS WARNING_MAIL_YN
+  FROM MIG_MAT_SPEC_DETAIL D
+  WHERE NOT EXISTS (
+      SELECT 1 FROM MAT_SPEC_DETAIL T
+      WHERE T.SPEC_ID = D.SPEC_ID
+      AND   NVL(T.PARAMETER,'~') = NVL(D.PARAMETER,'~')
+  )  
