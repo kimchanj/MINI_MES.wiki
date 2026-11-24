@@ -1,285 +1,505 @@
-### step 20 #####
-step_no: "20"
-step_name: "SUPLRL_MTD_INSERT"
-source_db: "dbaas"
-target_db: "dbaas"
-target_table: "MATL_SUPLRL_MTD"
-exec_type: "FULL"
-result_type: "COUNT"
-depends_on: ["01"]     # 실질적으론 전체 이관 완료 후 실행 (이관 마지막 단계)
+step_no: "23"
+step_name: "TEMP_PROGRESS_CODE_FILL"
+depends_on: ["03", "13", "14-1", "14-2"]
 
-# [GAP 변경] 원본은 MAT_SPEC_INFO의 MWP_CODE IS NOT NULL 행 전체를 매번 다시 읽어 INSERT했음.
-# SUPLRL_MTD_CODE = MWP_CODE + '-001' 로 MWP_CODE당 정확히 1행이 생성되는 구조라, 갭 재실행 시
-# 1차 마이그레이션에서 이미 넣은 MWP_CODE까지 전부 재선택되어 PK(SUPLRL_MTD_CODE) 충돌로
-# INSERT 전체가 실패할 위험이 있음. MATL_SUPLRL_MTD에 아직 없는 MWP_CODE만 선택하도록
-# NOT EXISTS 가드 추가 (business_key = MWP_CODE).
-source_select_sql: |
-  SELECT A.SPEC_ID, A.MWP_CODE, A.MAT_CODE AS MATL_CODE, A.VENDOR_CODE AS VENDOR_ID,
-         A.INPUT_DIVISION, A.REPRSN_VENDOR_NAME, A.LINE_LIST, A.IQC_DIVISION,
-         A.IQC_MATL_TYPE, A.M_TYPE, A.VENDOR, A.MATERIAL, A.GRADE, A.TYPE, A.VENDOR_OMS
-  FROM MAT_SPEC_INFO A
-  WHERE 1 = 1
-    AND A.MWP_CODE IS NOT NULL
-    AND NOT EXISTS (
-        SELECT 1 FROM MATL_SUPLRL_MTD T WHERE T.MWP_CODE = A.MWP_CODE
-    )
-    -- [GAP 변경 2] Step01 갭에서 개정 SPEC_ID가 기존 MWP_CODE를 승계하므로, 같은 MWP_CODE의 행이
-    --   MAT_SPEC_INFO에 여러 건일 수 있다. MWP_CODE당 1건(가장 먼저 들어온 SPEC_ID)만 선택해
-    --   SUPLRL_MTD_CODE(=MWP_CODE-001) 중복 INSERT를 막는다.
-    AND A.SPEC_ID = (
-        SELECT MIN(X.SPEC_ID) FROM MAT_SPEC_INFO X WHERE X.MWP_CODE = A.MWP_CODE
-    )
-
-insert_sql: |
-  INSERT INTO MATL_SUPLRL_MTD (
-      SUPLRL_MTD_CODE, MWP_CODE, MATL_CODE, VENDOR_ID, INPUT_DIVISION,
-      REPRSN_VENDOR_NAME, LINE_LIST, IQC_DIVISION, IQC_MATL_TYPE,
-      M_TYPE, VENDOR, MATERIAL, GRADE, TYPE, VENDOR_OMS,
-      SUPLRL_MTD_NAME, SUPLRL_MTD_USE_YN, REMARKS,
-      CREATE_DATE, CREATE_USER_ID, UPDATE_DATE, UPDATE_USER_ID
-  ) VALUES (
-      :SUPLRL_MTD_CODE, :MWP_CODE, :MATL_CODE, :VENDOR_ID, :INPUT_DIVISION,
-      :REPRSN_VENDOR_NAME, :LINE_LIST, :IQC_DIVISION, :IQC_MATL_TYPE,
-      :M_TYPE, :VENDOR, :MATERIAL, :GRADE, :TYPE, :VENDOR_OMS,
-      NULL, NULL, NULL,
-      SYSDATE, 'MIG', SYSDATE, 'MIG'
-  )
-  
-# ── [GAP 변경] (2026-10-14) MAT_SPEC_INFO 조인 중복 방지 ─────────────────────────
-# 갭 이관에서는 같은 (VENDOR, M_TYPE, MATERIAL, GRADE, TYPE)에 SPEC_ID가 다른 행이 2건 이상
-# 생길 수 있다(개정으로 신규 SPEC_ID 유입, 또는 같은 배치에 SPEC_ID 여러 개).
-# USING 서브쿼리가 같은 대상 행에 여러 번 매칭되면 MERGE가 ORA-30926 으로 실패한다
-# (10/27 본 이관은 5대 속성당 1행이라 문제 없었음).
-# → 5대 속성당 1건(MWP_CODE가 있는 행 우선, 그다음 SPEC_ID 최대)만 조인하도록
-#   MAT_SPEC_INFO를 인라인 뷰로 교체. 그 외(WHERE T.MWP_CODE IS NULL 가드 등)는 원본 그대로.
-step_no: "21"
-step_name: "VENDOR_NAME_HIST_MWP_CODE_BACKFILL"
-source_db: "mwp"
-target_db: "dbaas"
-exec_type: "TEMP_TABLE"
-result_type: "ROWCOUNT"    # 검증 로직 없음 (성공=PASS)
-depends_on: ["20"]     # 이관 마지막 단계 (6개 테이블 대상 소급 반영)
-
-# ── 배경 (박민호 차장 의견, 2026-08) ──────────────────────────
-# MWP_CODE 채번(Step01)은 MAT_SPEC_INFO의 "현재 사명" 기준으로 이뤄지는데,
-# 실적 테이블(MAT_SHIPMENT 등)의 VENDOR는 데이터 발생 당시의 "과거 사명" 그대로 들어있어서
-# 5속성(M_TYPE/VENDOR/MATERIAL/GRADE/TYPE) 조인 시 VENDOR 불일치로 MWP_CODE가 NULL로
-# 남는 케이스가 있음. MATL_VENDOR_MAIN_HIST(MWP DB, 과거명↔현재명 매핑)를 다리 삼아,
-# 과거 사명으로 남은 행만 소급으로 MWP_CODE/MATL_CODE 채움.
+# ════════════════════════════════════════════════════════════════════════════
+# Step 23 — 진행 중 상태(TEMP 포함) 행에 MWP_CODE / PARAM_CODE 선부여  [GAP 전용, 신규]
+# ════════════════════════════════════════════════════════════════════════════
+# 목적
+#   결재 등 TO-BE 기능은 MWP_CODE / PARAM_CODE 가 비어 있는 행에서 실패한다. AS-IS 는 진행 중(TEMP 포함) 행에
+#   코드를 주지 않으므로, 오픈(11/2 13:00) 전에 이 행들에도 채워 둔다.
+#   갭 1차(10/30)에 일괄, 2차(11/2)에 변경분을 실행한다. 갭의 맨 마지막(Step22 이후,
+#   MWP 운영 SQL 추출 이전)에 실행한다.
 #
-# ── 사전 단계: TEMP_V5_MATL_VENDOR_MAIN_HIST 최신화 (MWP → DBaaS) ─────────
-# DB Link 정책상 금지라 Python이 직접 MWP에서 조회해서 DBaaS로 복사(브릿지).
-# 별도 DDL이 없는 임시 성격 테이블이라 — 있으면 TRUNCATE, 없으면 MWP 원본(MATL_VENDOR_MAIN_HIST)
-# 컬럼 구조를 그대로 읽어와 CREATE 후 재적재.
-mwp_vendor_hist_source_table: "MATL_VENDOR_MAIN_HIST"
-dbaas_vendor_hist_temp_table: "TEMP_V5_MATL_VENDOR_MAIN_HIST"
+# 하위 스텝 (순서 고정, 23-1 이 FAIL 이면 23-2 는 실행하지 않는다)
+#   23-1  MWP_CODE 채번   : MATL_MWP_CODE_MST INSERT + WP_MATL_SUPLR_CTRL.MWP_CODE + WP_MATL_MAIN_SUB_CRITR.IQC_*
+#   23-2  PARAM_CODE 채번 : WP_MATL_MAIN_SPEC.PARAM_CODE / SPEC_TYPE / OCAP_YN / WARNING_MAIL_YN
+#   23-2 는 MWP_CODE 가 확인되는 행만 채우므로 23-1 이 먼저 끝나야 한다.
+#
+# 기존 스텝과의 관계 (기존 스텝은 건드리지 않는다)
+#   - Step13(MWP_CODE 보정)은 폐기(007)만 처리한다 (TEMP_SPEC 제외). 23-1 은 그 나머지 진행 상태만 대상으로 한다.
+#   - 14-1 은 적용중(004)/폐기(007)만, 23-2 는 진행 상태만 대상으로 한다 (대상이 겹치지 않음).
+#   - 두 하위 스텝 모두 "비어 있는 행만" 채운다. 이미 값이 있는 행은 바뀌지 않는다 → 재실행 0건.
+#   - MAT_VALUE 는 적용중/폐기만 코드를 매핑하므로 Step23 와 무관하다.
+#   - 운영 SQL 추출(mwp_prod_sql_extract_gap.py)은 MATL_MWP_CODE_MST / WP_MATL_SUPLR_CTRL /
+#     WP_MATL_MAIN_SUB_CRITR / WP_MATL_MAIN_SPEC 를 기준선 스냅샷과 비교해 뽑으므로, 23-1/23-2 결과가 자동으로 나간다.
+#
+# 대상 행 범위 (23-1 의 SUPLR_CTRL/CRITR 행, 23-2 의 MAIN_SPEC 행 공통)
+#   포함 : STATUS_SEG 002/003/005/008  +  SPEC_NO_ID 가 TEMP_SPEC / TEMP_MGMT_LINE
+#   제외 : 001 미작성, 009 복원 결재중 [10/28 요구사항 변경: 제정 화면에서 코드를 생성하므로 소급 불필요], 006 구버전, 010 Drop,
+#          그 외 SPEC_NO_ID(DROP_yyyymmddhhmmss 등)
+#   ※ [10/30 변경] 23-2 는 대상 범위의 MAIN_SPEC 행을 USE_TYPE(D/I) 구분 없이 채번한다. 예외 11건(KMA02781-014 / AMS29501-002 의 D 행)만 제외.
+#      23-1 의 SUPLR_CTRL/CRITR 대상과 23-2 의 SUPLR_CTRL(S.USE_TYPE != 'D') 조건은 그대로다.
+#   ※ TEMP 행의 실제 상태는 002/003/007 뿐이라(10/28 조회) 001/009 제외가 TEMP 대상에 영향을 주지 않는다.
+#   ※ 14-2 의 SRC_PRIO=1 모집단(번호 계산 참조)과 같은 범위로 유지할 것.
 
-mwp_vendor_hist_select_sql: |
-  SELECT * FROM MATL_VENDOR_MAIN_HIST
+sub_steps:
 
-vendor_alias_select_sql: |
-  SELECT * FROM TEMP_V5_MATL_VENDOR_MAIN_HIST
-  WHERE USE_YN = 'Y'
-    AND ORIGIN_VENDOR_NAME IS NOT NULL
+  # ══════════════════════════════════════════════════════════════════════════
+  # 23-1: MWP_CODE 채번 (MWP 내부 + DBaaS 코드 읽기 전용)
+  # ══════════════════════════════════════════════════════════════════════════
+  - step_no: "23-1"
+    step_name: "TEMP_PROGRESS_MWP_CODE_FILL"
+    parent_step_no: "23"
+    source_db: "dbaas"      # DBaaS MAT_SPEC_INFO 의 MWP_CODE 를 읽기만 한다 (번호 충돌 방지)
+    target_db: "mwp"
+    exec_type: "MEMORY"
+    result_type: "ROWCOUNT"
 
-# ── 6개 테이블 UPDATE — ANSI-SQL MERGE 문 ─────────────────────
-# ※ ORA-38104 수정: MWP_CODE는 UPDATE 대상 컬럼이라 ON절에 넣으면 안 됨
-#   (Oracle이 매칭 조건과 갱신 대상이 같은 컬럼이면 금지함).
-#   "이미 채번된 건 건드리지 않는다"는 조건은 ON절이 아니라
-#   WHEN MATCHED THEN UPDATE ... WHERE 절로 옮겨서 처리.
-update_sql_list:
-  - table: "MAT_SHIPMENT"
-    sql: |
-      MERGE INTO MAT_SHIPMENT T
-      USING (
-          SELECT V.ORIGIN_VENDOR_NAME, I.MWP_CODE, I.MAT_CODE, I.M_TYPE, I.MATERIAL,
-                 NVL(I.GRADE,'UNKNOWN') AS GRADE, NVL(I.TYPE,'UNKNOWN') AS TYPE
-          FROM TEMP_V5_MATL_VENDOR_MAIN_HIST V
-          JOIN (SELECT S2.*
-                  FROM (SELECT X.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY X.VENDOR, X.M_TYPE, X.MATERIAL,
-                                                NVL(X.GRADE,'UNKNOWN'), NVL(X.TYPE,'UNKNOWN')
-                                   ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                            X.SPEC_ID DESC) AS RN_GAP
-                          FROM MAT_SPEC_INFO X) S2
-                 WHERE S2.RN_GAP = 1) I ON I.VENDOR = V.REPRSN_VENDOR_NAME
-          WHERE V.USE_YN = 'Y'
-      ) S
-      ON (
-          T.VENDOR = S.ORIGIN_VENDOR_NAME
-          AND T.M_TYPE = S.M_TYPE
-          AND T.MATERIAL = S.MATERIAL
-          AND NVL(T.GRADE,'UNKNOWN') = S.GRADE
-          AND NVL(T.TYPE,'UNKNOWN') = S.TYPE
+    # 채번 규칙 (Step13 과 동일, 대상 상태만 다름)
+    #   1) MATL_MWP_CODE_MST 에 같은 (소재, 업체) 가 이미 있으면 그 MWP_CODE 를 쓴다 (EXT).
+    #   2) 없으면 <소재코드>_NNN 으로 새로 채번한다 (NEW): MST 와 DBaaS MAT_SPEC_INFO 의 소재별 최대 순번 + 1.
+    #   3) MWP_CODE 가 '-'(또는 NULL)인 행만 대상 → 재실행 0건.
+    #   4) 채우는 곳: MATL_MWP_CODE_MST(신규 행만 INSERT), WP_MATL_SUPLR_CTRL.MWP_CODE,
+    #                 WP_MATL_MAIN_SUB_CRITR.IQC_DIVISION / IQC_MATL_TYPE (비어 있는 값만).
+    # 코드를 만들 수 없는 행: 업체(VENDOR_ID)가 없거나 업체 마스터에 없는 행, 소재그룹(MAT_MTYPE)이
+    #   유효하지 않은 행은 gap_select 조인에서 빠진다 (Step13 과 같음). 건수는 unfixable_count_sql 로 로그에 남는다.
+
+    # [확인 필요] 신규 MST 행의 INPUT_DIVISION: KEEP = Step13 처럼 SPEC_NO_ID 값 그대로(TEMP 포함),
+    #   NULL = TEMP_SPEC / TEMP_MGMT_LINE 일 때만 NULL (NOT NULL 제약이면 INSERT 가 실패하니 리허설에서 확인)
+    temp_input_division: "KEEP"
+
+    gap_select_sql: |
+      SELECT
+            DISTINCT C.LINE_LIST AS DIVSN_TYPE
+          , C.SPEC_NO_ID
+          , M.MATL_GROUP_ID
+          , MCC.COMMON_CODE_NAME AS MATL_GROUP_NAME
+          , V.VENDOR_NAME
+          , V.VENDOR_ID
+          , M.MATL_NAME
+          , (
+              SELECT COMMON_CODE_NAME
+              FROM MATL_COMMON_CODE
+              WHERE GROUP_ID = 'MAT_GRADE'
+              AND COMMON_CODE = M.MATL_GRADE_NAME
+              AND ROWNUM = 1) AS MATL_GRADE_NAME
+          , (
+              SELECT COMMON_CODE_NAME
+              FROM MATL_COMMON_CODE
+              WHERE GROUP_ID = 'MAT_TYPE'
+              AND COMMON_CODE = M.MATL_TYPE
+              AND ROWNUM = 1
+          ) AS MATL_TYPE_NAME
+          , M.MATL_CODE
+          , C.STATUS_SEG
+          , S.MWP_CODE AS MWP_CODE
+      FROM WP_MATL_MAIN_SUB M
+          , WP_MATL_SUPLR_CTRL S
+          , WP_MATL_MAIN_SUB_CRITR C
+          , WP_MATL_VENDOR_MAIN V
+          , (
+              SELECT COMMON_CODE, COMMON_CODE_NAME
+              FROM MATL_COMMON_CODE
+              WHERE GROUP_ID = 'MAT_MTYPE' AND USE_YN = 'Y'
+          ) MCC
+      WHERE M.MATL_CODE = S.MATL_ID
+        AND M.DIVSN_TYPE = C.DIVSN_TYPE
+        AND S.VENDOR_ID = V.VENDOR_ID
+        AND S.MATL_ID = C.MATL_CODE
+        AND S.SPEC_NO_ID = C.SPEC_NO_ID
+        AND M.MATL_GROUP_ID = MCC.COMMON_CODE
+        AND NVL(S.USE_TYPE, ' ') != 'D'
+        AND NVL(S.MWP_CODE, '-') = '-'
+        AND C.STATUS_SEG NOT IN ('001', '006', '009', '010')
+        AND (    C.STATUS_SEG IN ('002', '003', '005', '008')
+              OR C.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+
+    # MATL_MWP_CODE_MST 전체 스냅샷 (Python dict 구성용, 1회 조회)
+    snapshot_select_sql: |
+      SELECT MWP_CODE, MATL_CODE, VENDOR_ID, IQC_DIVISION, IQC_MATL_TYPE
+      FROM MATL_MWP_CODE_MST
+
+    # DBaaS 에서 이미 쓰인 MWP_CODE (소재별 최대 순번 계산에만 사용, 읽기 전용)
+    dbaas_codes_sql: |
+      SELECT DISTINCT MWP_CODE
+        FROM MAT_SPEC_INFO
+       WHERE MWP_CODE IS NOT NULL AND MWP_CODE != '-'
+
+    # 신규 MWP_CODE INSERT (Step13 과 동일: 폐기 코드와 같은 MWP_CODE_USE_YN='N')
+    # [확인 필요] MWP_CODE_USE_YN 'N' 이 진행 상태 코드에도 맞는지 (박은나님 확인)
+    insert_new_code_sql: |
+      INSERT INTO MATL_MWP_CODE_MST (
+          MWP_CODE, MATL_CODE, VENDOR_ID, INPUT_DIVISION,
+          MWP_CODE_USE_YN, MWP_CODE_IN_DATE, MWP_CODE_DEL_DATE, DEL_USER_ID,
+          REPRSN_VENDOR_NAME, REMARKS, CREATE_DATE, CREATE_USER_ID,
+          UPDATE_DATE, UPDATE_USER_ID, LINE_LIST, IQC_DIVISION, IQC_MATL_TYPE,
+          M_TYPE, VENDOR, MATERIAL, GRADE, TYPE, VENDOR_OMS
+      ) VALUES (
+          :MWP_CODE, :MATL_CODE, :VENDOR_ID, :INPUT_DIVISION,
+          'N', SYSDATE, NULL, NULL,
+          :REPRSN_VENDOR_NAME, NULL, SYSDATE, 'MIG',
+          SYSDATE, 'MIG', :LINE_LIST, :IQC_DIVISION, :IQC_MATL_TYPE,
+          :M_TYPE, :VENDOR, :MATERIAL, :GRADE, :TYPE, :VENDOR_OMS
       )
-      WHEN MATCHED THEN UPDATE SET
-          T.MWP_CODE = S.MWP_CODE,
-          T.MATL_CODE = S.MAT_CODE
-      WHERE T.MWP_CODE IS NULL
 
-  - table: "MAT_WARNING_HIST"
-    sql: |
-      MERGE INTO MAT_WARNING_HIST T
+    # CRITR 의 IQC 값: Step13 과 달리 "비어 있는 값만" 채운다 (AS-IS 에서 이미 들어 있는 값은 덮어쓰지 않음)
+    update_sub_critr_sql: |
+      UPDATE WP_MATL_MAIN_SUB_CRITR SET
+          IQC_DIVISION  = NVL(IQC_DIVISION, :IQC_DIVISION),
+          IQC_MATL_TYPE = NVL(IQC_MATL_TYPE, (
+              SELECT COMMON_CODE FROM MATL_COMMON_CODE
+              WHERE GROUP_ID = 'MAT_MTYPE' AND COMMON_CODE_NAME = :IQC_MATL_TYPE
+          ))
+      WHERE MATL_CODE = :MATL_CODE
+        AND SPEC_NO_ID = :SPEC_NO_ID
+        AND (IQC_DIVISION IS NULL OR IQC_MATL_TYPE IS NULL)
+
+    update_suplr_ctrl_sql: |
+      UPDATE WP_MATL_SUPLR_CTRL SET
+          MWP_CODE = :MWP_CODE
+      WHERE MATL_ID    = :MATL_CODE
+        AND VENDOR_ID  = :VENDOR_ID
+        AND SPEC_NO_ID = :SPEC_NO_ID
+        AND NVL(MWP_CODE, '-') = '-'
+        AND NVL(USE_TYPE, ' ') != 'D'
+
+    # 참고용(로그): 범위 안인데 MWP_CODE 를 만들 수 없는 행 수 (업체/업체마스터/소재그룹 문제)
+    unfixable_count_sql: |
+      SELECT COUNT(*)
+        FROM WP_MATL_SUPLR_CTRL S
+       INNER JOIN WP_MATL_MAIN_SUB_CRITR C
+               ON S.MATL_ID = C.MATL_CODE AND S.SPEC_NO_ID = C.SPEC_NO_ID
+       WHERE NVL(S.USE_TYPE, ' ') != 'D'
+         AND NVL(S.MWP_CODE, '-') = '-'
+         AND C.STATUS_SEG NOT IN ('001', '006', '009', '010')
+         AND (    C.STATUS_SEG IN ('002', '003', '005', '008')
+               OR C.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+         AND NOT EXISTS (
+               SELECT 1
+                 FROM WP_MATL_MAIN_SUB M
+                INNER JOIN WP_MATL_VENDOR_MAIN V ON V.VENDOR_ID = S.VENDOR_ID
+                INNER JOIN MATL_COMMON_CODE MC
+                        ON MC.GROUP_ID = 'MAT_MTYPE' AND MC.USE_YN = 'Y' AND MC.COMMON_CODE = M.MATL_GROUP_ID
+                WHERE M.MATL_CODE = S.MATL_ID AND M.DIVSN_TYPE = C.DIVSN_TYPE )
+
+    # 참고용(미리보기/현업 확인): MWP_CODE 를 만들 수 없는 행의 목록과 사유
+    unfixable_detail_sql: |
+      SELECT C.STATUS_SEG
+           , S.MATL_ID AS MATL_CODE
+           , S.VENDOR_ID
+           , S.SPEC_NO_ID
+           , CASE WHEN S.VENDOR_ID IS NULL THEN '1.VENDOR_ID 없음'
+                  WHEN NOT EXISTS (SELECT 1 FROM WP_MATL_VENDOR_MAIN V WHERE V.VENDOR_ID = S.VENDOR_ID)
+                       THEN '2.업체마스터 없음'
+                  WHEN NOT EXISTS (SELECT 1 FROM WP_MATL_MAIN_SUB M
+                                    WHERE M.MATL_CODE = S.MATL_ID AND M.DIVSN_TYPE = C.DIVSN_TYPE)
+                       THEN '3.소재(MAIN_SUB) 없음'
+                  ELSE '4.소재그룹(MAT_MTYPE) 무효'
+             END AS REASON
+        FROM WP_MATL_SUPLR_CTRL S
+       INNER JOIN WP_MATL_MAIN_SUB_CRITR C
+               ON S.MATL_ID = C.MATL_CODE AND S.SPEC_NO_ID = C.SPEC_NO_ID
+       WHERE NVL(S.USE_TYPE, ' ') != 'D'
+         AND NVL(S.MWP_CODE, '-') = '-'
+         AND C.STATUS_SEG NOT IN ('001', '006', '009', '010')
+         AND (    C.STATUS_SEG IN ('002', '003', '005', '008')
+               OR C.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+         AND NOT EXISTS (
+               SELECT 1
+                 FROM WP_MATL_MAIN_SUB M
+                INNER JOIN WP_MATL_VENDOR_MAIN V ON V.VENDOR_ID = S.VENDOR_ID
+                INNER JOIN MATL_COMMON_CODE MC
+                        ON MC.GROUP_ID = 'MAT_MTYPE' AND MC.USE_YN = 'Y' AND MC.COMMON_CODE = M.MATL_GROUP_ID
+                WHERE M.MATL_CODE = S.MATL_ID AND M.DIVSN_TYPE = C.DIVSN_TYPE )
+       ORDER BY 1, 2, 4
+
+    # 검증: 코드를 만들 수 있는데도 MWP_CODE 가 '-' 로 남은 행 수 (0 이어야 PASS)
+    verify_sql: |
+      SELECT COUNT(*)
+        FROM WP_MATL_MAIN_SUB M
+       INNER JOIN WP_MATL_SUPLR_CTRL S ON M.MATL_CODE = S.MATL_ID
+       INNER JOIN WP_MATL_MAIN_SUB_CRITR C
+               ON M.DIVSN_TYPE = C.DIVSN_TYPE AND S.MATL_ID = C.MATL_CODE AND S.SPEC_NO_ID = C.SPEC_NO_ID
+       INNER JOIN WP_MATL_VENDOR_MAIN V ON S.VENDOR_ID = V.VENDOR_ID
+       INNER JOIN MATL_COMMON_CODE MC
+               ON MC.GROUP_ID = 'MAT_MTYPE' AND MC.USE_YN = 'Y' AND MC.COMMON_CODE = M.MATL_GROUP_ID
+       WHERE NVL(S.USE_TYPE, ' ') != 'D'
+         AND NVL(S.MWP_CODE, '-') = '-'
+         AND C.STATUS_SEG NOT IN ('001', '006', '009', '010')
+         AND (    C.STATUS_SEG IN ('002', '003', '005', '008')
+               OR C.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+    verify_pass_condition: "== 0"
+    verify_type: "NULL_CHECK"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # 23-2: PARAM_CODE 채번 (DBaaS 코드 읽기 전용 → MWP WP_MATL_MAIN_SPEC)
+  # ══════════════════════════════════════════════════════════════════════════
+  # 채번 규칙 (개발팀 재사용 규칙: 같은 MWP_CODE + 같은 파라미터명 → 같은 코드)
+  #   1) 같은 (MWP_CODE, PARAM_NAME) 에 이미 코드가 있으면 그 코드를 쓴다.
+  #      우선순위: DBaaS 상세/MWP 적용중(004) > MWP 폐기(007) > MWP 그 외 상태 > MWP 삭제(D) 행. 동순위는 작은 코드.
+  #   2) 없으면 새로 채번: (MWP_CODE 의 현재 최대 순번 — MWP 전체 + DBaaS 상세) + 이름별 순번.
+  #      같은 이름은 같은 번호를 받는다 (행마다가 아니라 이름마다 번호 1개).
+  #   3) 접두사: SAS-/SCS-/DSK- (CRITR.LINE_LIST 기준, 14-1 과 동일).
+  #   DBaaS 코드를 읽는 이유: 14-2 가 DBaaS 에서만 쓰는 번호를 이미 줬을 수 있어, MWP 만 보면 번호가 겹친다.
+  # 변경하는 컬럼: PARAM_CODE, SPEC_TYPE, OCAP_YN, WARNING_MAIL_YN (14-1 과 동일 계산식, NULL 행만)
+  #   상태/그 외 컬럼은 건드리지 않는다.
+  # 알려진 한계
+  #   - 코드 부여 후 사용자가 TEMP 행을 수정해도 SPEC_TYPE/OCAP_YN/WARNING_MAIL_YN 은 갱신되지 않는다.
+  #   - MWP_CODE 를 못 찾는 행(23-1 에서도 못 만든 행)은 건너뛰고 verify 에서 건수로 드러난다.
+  #   - 임시 테이블(MWP): TEMP_V5_DBAAS_PARAM_CODE — 성공 시 삭제, 실패 시 _FAILED_<시각> 로 보존.
+  - step_no: "23-2"
+    step_name: "TEMP_PROGRESS_PARAM_CODE_FILL"
+    parent_step_no: "23"
+    source_db: "dbaas"
+    target_db: "mwp"
+    exec_type: "TEMP_TABLE"
+    result_type: "ROWCOUNT"
+
+    dbaas_select_sql: |
+      SELECT I.MWP_CODE
+           , D.PARAMETER   AS PARAM_NAME
+           , D.PARAM_CODE
+        FROM MAT_SPEC_DETAIL D
+       INNER JOIN MAT_SPEC_INFO I ON D.SPEC_ID = I.SPEC_ID
+       WHERE I.MWP_CODE IS NOT NULL
+         AND D.PARAM_CODE IS NOT NULL
+         AND REGEXP_LIKE(D.PARAM_CODE, '-[0-9]{6}$')
+       GROUP BY I.MWP_CODE, D.PARAMETER, D.PARAM_CODE
+
+    temp_table:
+      name: "TEMP_V5_DBAAS_PARAM_CODE"
+      ddl: |
+        CREATE TABLE TEMP_V5_DBAAS_PARAM_CODE (
+            MWP_CODE    VARCHAR2(50),
+            PARAM_NAME  VARCHAR2(200),
+            PARAM_CODE  VARCHAR2(67)
+        )
+      bulk_insert_sql: |
+        INSERT INTO TEMP_V5_DBAAS_PARAM_CODE
+            (MWP_CODE, PARAM_NAME, PARAM_CODE)
+        VALUES
+            (:MWP_CODE, :PARAM_NAME, :PARAM_CODE)
+
+    # [10/30 변경 2] 23-2 대상 범위(진행 상태/TEMP)의 스펙 행은 USE_TYPE 이 D 든 I 든 모두 PARAM_CODE/SPEC_TYPE/OCAP_YN/
+    #   WARNING_MAIL_YN 을 채번한다 (현업 요청). 백업 기준 5년치 제외 조건은 없다.
+    #   예외: 현업(박은나) 지정 2차 소급 제외 11건 — 아래 두 스펙의 삭제(D) 행 (tgt, verify_sql 모두 제외).
+    merge_sql: |
+      MERGE INTO WP_MATL_MAIN_SPEC T
       USING (
-          SELECT V.ORIGIN_VENDOR_NAME, I.MWP_CODE, I.MAT_CODE, I.M_TYPE, I.MATERIAL,
-                 NVL(I.GRADE,'UNKNOWN') AS GRADE, NVL(I.TYPE,'UNKNOWN') AS TYPE
-          FROM TEMP_V5_MATL_VENDOR_MAIN_HIST V
-          JOIN (SELECT S2.*
-                  FROM (SELECT X.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY X.VENDOR, X.M_TYPE, X.MATERIAL,
-                                                NVL(X.GRADE,'UNKNOWN'), NVL(X.TYPE,'UNKNOWN')
-                                   ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                            X.SPEC_ID DESC) AS RN_GAP
-                          FROM MAT_SPEC_INFO X) S2
-                 WHERE S2.RN_GAP = 1) I ON I.VENDOR = V.REPRSN_VENDOR_NAME
-          WHERE V.USE_YN = 'Y'
-      ) S
-      ON (
-          T.VENDOR = S.ORIGIN_VENDOR_NAME
-          AND T.M_TYPE = S.M_TYPE
-          AND T.MATERIAL = S.MATERIAL
-          AND NVL(T.GRADE,'UNKNOWN') = S.GRADE
-          AND NVL(T.TYPE,'UNKNOWN') = S.TYPE
+          WITH tgt AS (
+              -- 코드를 채울 대상 행 (14-1 의 joined 와 같은 조인 구조, 상태 범위만 다름)
+              SELECT A.DIVSN_TYPE
+                   , A.MATL_CODE
+                   , A.SPEC_NO_ID
+                   , A.SPEC_SEQ_ID
+                   , A.VENDOR_ID
+                   , A.PARAM_NAME
+                   , C.MWP_CODE
+                   , A.PARAM_CODE AS CUR_PARAM_CODE
+                   , CASE WHEN SC.LINE_LIST IN ('SAS', 'SCS') THEN A.SPEC_TYPE
+                          WHEN A.SPEC_TYPE NOT IN ('1') AND A.PARAM_NAME LIKE 'R\_%' ESCAPE '\' THEN '2'
+                          WHEN A.SPEC_TYPE NOT IN ('1') THEN '3'
+                          ELSE A.SPEC_TYPE
+                     END AS SPEC_TYPE
+                   , DECODE(A.SPEC_TYPE, '1', 'Y', 'N') AS OCAP_YN
+                   , DECODE(A.SPEC_TYPE, '1', 'Y', 'N') AS WARNING_MAIL_YN
+                   , CASE WHEN SC.LINE_LIST = 'SAS' THEN 'SAS-'
+                          WHEN SC.LINE_LIST = 'SCS' THEN 'SCS-'
+                          ELSE 'DSK-'
+                     END AS PARAM_CODE_PREFIX
+                FROM (
+                         -- [10/23 수정] S.MWP_CODE 를 함께 꺼낸다. 같은 (소재, 업체)에 MWP_CODE 가 2개 이상인 경우
+                         --   (MATL_MWP_CODE_MST 에 같은 소재·업체가 여러 코드로 존재) 바깥 조인이 코드마다 행을
+                         --   늘려 같은 대상 행에 서로 다른 PARAM_CODE 가 붙었고, 이것이 ORA-30926 의 원인이었다.
+                         --   대상 행의 MWP_CODE 는 그 스펙의 SUPLR_CTRL.MWP_CODE 하나로 확정한다.
+                         SELECT SC.DIVSN_TYPE
+                              , SC.MATL_CODE
+                              , S.SPEC_NO_ID
+                              , S.VENDOR_ID
+                              , S.MWP_CODE
+                           FROM WP_MATL_MAIN_SUB M
+                          INNER JOIN WP_MATL_MAIN_SUB_CRITR SC
+                                      ON M.DIVSN_TYPE = SC.DIVSN_TYPE
+                                     AND M.MATL_CODE = SC.MATL_CODE
+                          INNER JOIN WP_MATL_SUPLR_CTRL S
+                                     ON SC.MATL_CODE = S.MATL_ID
+                                    AND SC.SPEC_NO_ID = S.SPEC_NO_ID
+                                    AND S.USE_TYPE != 'D'
+                          INNER JOIN MATL_MWP_CODE_MST C
+                                     ON S.MATL_ID = C.MATL_CODE
+                                    AND S.VENDOR_ID = C.VENDOR_ID
+                                    AND S.MWP_CODE = C.MWP_CODE
+                          WHERE SC.STATUS_SEG NOT IN ('001', '006', '009', '010')
+                            AND (    SC.STATUS_SEG IN ('002', '003', '005', '008')
+                                  OR SC.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+                       GROUP BY SC.DIVSN_TYPE
+                              , SC.MATL_CODE
+                              , S.SPEC_NO_ID
+                              , S.VENDOR_ID
+                              , S.MWP_CODE
+                     ) M
+               INNER JOIN WP_MATL_MAIN_SUB_CRITR SC
+                               ON M.DIVSN_TYPE = SC.DIVSN_TYPE
+                              AND M.MATL_CODE = SC.MATL_CODE
+                              AND M.SPEC_NO_ID = SC.SPEC_NO_ID
+               INNER JOIN WP_MATL_MAIN_SPEC A
+                               ON M.DIVSN_TYPE = A.DIVSN_TYPE
+                              AND M.MATL_CODE = A.MATL_CODE
+                              AND M.SPEC_NO_ID = A.SPEC_NO_ID
+                              AND M.VENDOR_ID = A.VENDOR_ID
+               INNER JOIN MATL_MWP_CODE_MST C
+                               ON A.MATL_CODE = C.MATL_CODE
+                              AND A.VENDOR_ID = C.VENDOR_ID
+                              AND M.MWP_CODE = C.MWP_CODE
+               WHERE A.PARAM_CODE IS NULL
+                 AND NOT (A.USE_TYPE = 'D' AND A.DIVSN_TYPE = 'MEM'
+                          AND (   (A.MATL_CODE = '0204-009019' AND A.SPEC_NO_ID = 'KMA02781-014' AND A.VENDOR_ID = 'DONGWOO_002')
+                               OR (A.MATL_CODE = '0204-010120' AND A.SPEC_NO_ID = 'AMS29501-002' AND A.VENDOR_ID = 'SST0000_001')))
+          ),
+          ref_all AS (
+              -- 번호 충돌 방지용 최대 순번 계산에만 쓴다 (existing_max).
+              -- 같은 (소재, 업체)에 MWP_CODE 가 여러 개면 각 코드의 행으로 중복 집계되지만, 최대값을 크게
+              -- 잡는 쪽이라 번호가 겹치지 않는다 (안전한 방향). 코드 재사용 판단은 아래 ref_attr 를 쓴다.
+              SELECT /*+ MATERIALIZE */ C2.MWP_CODE
+                   , A2.PARAM_NAME
+                   , A2.PARAM_CODE
+                   , CASE WHEN A2.USE_TYPE = 'D'      THEN 4
+                          WHEN SC2.STATUS_SEG = '004' THEN 1
+                          WHEN SC2.STATUS_SEG = '007' THEN 2
+                          ELSE 3
+                     END AS PRIO
+                FROM WP_MATL_MAIN_SPEC A2
+               INNER JOIN MATL_MWP_CODE_MST C2
+                       ON A2.MATL_CODE = C2.MATL_CODE
+                      AND A2.VENDOR_ID = C2.VENDOR_ID
+                LEFT JOIN WP_MATL_MAIN_SUB_CRITR SC2
+                       ON A2.DIVSN_TYPE = SC2.DIVSN_TYPE
+                      AND A2.MATL_CODE = SC2.MATL_CODE
+                      AND A2.SPEC_NO_ID = SC2.SPEC_NO_ID
+               WHERE A2.PARAM_CODE IS NOT NULL
+                 AND REGEXP_LIKE(A2.PARAM_CODE, '-[0-9]{6}$')
+              UNION ALL
+              SELECT X.MWP_CODE, X.PARAM_NAME, X.PARAM_CODE, 1 AS PRIO
+                FROM TEMP_V5_DBAAS_PARAM_CODE X
+               WHERE X.PARAM_CODE IS NOT NULL
+                 AND REGEXP_LIKE(X.PARAM_CODE, '-[0-9]{6}$')
+          ),
+          ref_attr AS (
+              -- 코드 재사용 후보: 각 코드가 어느 MWP_CODE 의 것인지 스펙의 SUPLR_CTRL.MWP_CODE 로 정확히 귀속한다.
+              -- (소재·업체만으로 MST 와 조인하면 MWP_CODE 가 여러 개인 경우 다른 MWP_CODE 의 코드가 섞인다)
+              SELECT /*+ MATERIALIZE */ S2.MWP_CODE
+                   , A2.PARAM_NAME
+                   , A2.PARAM_CODE
+                   , CASE WHEN A2.USE_TYPE = 'D'      THEN 4
+                          WHEN SC2.STATUS_SEG = '004' THEN 1
+                          WHEN SC2.STATUS_SEG = '007' THEN 2
+                          ELSE 3
+                     END AS PRIO
+                FROM WP_MATL_MAIN_SPEC A2
+               INNER JOIN WP_MATL_SUPLR_CTRL S2
+                       ON S2.MATL_ID = A2.MATL_CODE
+                      AND S2.VENDOR_ID = A2.VENDOR_ID
+                      AND S2.SPEC_NO_ID = A2.SPEC_NO_ID
+               INNER JOIN MATL_MWP_CODE_MST C2
+                       ON C2.MATL_CODE = A2.MATL_CODE
+                      AND C2.VENDOR_ID = A2.VENDOR_ID
+                      AND C2.MWP_CODE = S2.MWP_CODE
+                LEFT JOIN WP_MATL_MAIN_SUB_CRITR SC2
+                       ON A2.DIVSN_TYPE = SC2.DIVSN_TYPE
+                      AND A2.MATL_CODE = SC2.MATL_CODE
+                      AND A2.SPEC_NO_ID = SC2.SPEC_NO_ID
+               WHERE A2.PARAM_CODE IS NOT NULL
+                 AND REGEXP_LIKE(A2.PARAM_CODE, '-[0-9]{6}$')
+              UNION ALL
+              SELECT X.MWP_CODE, X.PARAM_NAME, X.PARAM_CODE, 1 AS PRIO
+                FROM TEMP_V5_DBAAS_PARAM_CODE X
+               WHERE X.PARAM_CODE IS NOT NULL
+                 AND REGEXP_LIKE(X.PARAM_CODE, '-[0-9]{6}$')
+          ),
+          ref_pick AS (
+              SELECT R.MWP_CODE, R.PARAM_NAME, R.PARAM_CODE
+                FROM (
+                         SELECT MWP_CODE, PARAM_NAME, PARAM_CODE
+                              , ROW_NUMBER() OVER (
+                                    PARTITION BY MWP_CODE, PARAM_NAME
+                                    ORDER BY PRIO, PARAM_CODE
+                                ) AS RN
+                           FROM ref_attr
+                     ) R
+               WHERE R.RN = 1
+          ),
+          existing_max AS (
+              -- MWP_CODE 별 최대 순번 (MWP 전체 + DBaaS 상세): 신규 번호가 어디서도 겹치지 않게 한다
+              SELECT MWP_CODE, MAX(TO_NUMBER(SUBSTR(PARAM_CODE, -6))) AS MAX_SEQ
+                FROM ref_all
+               GROUP BY MWP_CODE
+          ),
+          new_names AS (
+              -- 기존 코드가 없는 (MWP_CODE, 이름) — 이름당 번호 1개
+              SELECT T2.MWP_CODE
+                   , T2.PARAM_NAME
+                   , MAX(T2.PARAM_CODE_PREFIX) AS PARAM_CODE_PREFIX
+                   , ROW_NUMBER() OVER (
+                         PARTITION BY T2.MWP_CODE
+                         ORDER BY CASE
+                                      WHEN REGEXP_LIKE(T2.PARAM_NAME, '^[A-Za-z]') THEN 1
+                                      WHEN REGEXP_LIKE(T2.PARAM_NAME, '^[0-9]') THEN 2
+                                      ELSE 3
+                                  END
+                                , T2.PARAM_NAME
+                     ) AS RN
+                FROM tgt T2
+                LEFT JOIN ref_pick RP
+                       ON RP.MWP_CODE = T2.MWP_CODE AND RP.PARAM_NAME = T2.PARAM_NAME
+               WHERE RP.PARAM_CODE IS NULL
+                 AND T2.MWP_CODE IS NOT NULL
+               GROUP BY T2.MWP_CODE, T2.PARAM_NAME
+          )
+          -- DISTINCT: 원천에 같은 키가 중복된 행(예: CRITR/SUPLR_CTRL 중복)이 있어도 같은 값이면 1행으로 합친다
+          --           (MERGE 에서 같은 대상 행에 원천이 2행 붙어 ORA-30926 이 나는 것을 막는다)
+          SELECT DISTINCT t.DIVSN_TYPE, t.MATL_CODE, t.SPEC_NO_ID, t.SPEC_SEQ_ID, t.VENDOR_ID
+               , t.SPEC_TYPE, t.OCAP_YN, t.WARNING_MAIL_YN
+               , CASE WHEN t.MWP_CODE IS NULL THEN NULL
+                      WHEN rp.PARAM_CODE IS NOT NULL THEN rp.PARAM_CODE
+                      ELSE nn.PARAM_CODE_PREFIX || t.MWP_CODE || '-' ||
+                           LPAD(NVL(em.MAX_SEQ, 0) + nn.RN, 6, '0')
+                 END AS PARAM_CODE
+            FROM tgt t
+            LEFT JOIN ref_pick rp
+                   ON rp.MWP_CODE = t.MWP_CODE AND rp.PARAM_NAME = t.PARAM_NAME
+            LEFT JOIN existing_max em
+                   ON em.MWP_CODE = t.MWP_CODE
+            LEFT JOIN new_names nn
+                   ON nn.MWP_CODE = t.MWP_CODE AND nn.PARAM_NAME = t.PARAM_NAME
+      ) S ON (
+              T.DIVSN_TYPE = S.DIVSN_TYPE
+          AND T.MATL_CODE = S.MATL_CODE
+          AND T.SPEC_NO_ID = S.SPEC_NO_ID
+          AND T.SPEC_SEQ_ID = S.SPEC_SEQ_ID
+          AND T.VENDOR_ID = S.VENDOR_ID
       )
-      WHEN MATCHED THEN UPDATE SET
-          T.MWP_CODE = S.MWP_CODE,
-          T.MAT_CODE = S.MAT_CODE
-      WHERE T.MWP_CODE IS NULL
+      WHEN MATCHED THEN
+      UPDATE SET T.PARAM_CODE      = S.PARAM_CODE
+               , T.SPEC_TYPE       = S.SPEC_TYPE
+               , T.OCAP_YN         = S.OCAP_YN
+               , T.WARNING_MAIL_YN = S.WARNING_MAIL_YN
+      WHERE T.PARAM_CODE IS NULL
+        AND S.PARAM_CODE IS NOT NULL
 
-  - table: "MAT_CYLINDER_MNGT"
-    sql: |
-      MERGE INTO MAT_CYLINDER_MNGT T
-      USING (
-          SELECT V.ORIGIN_VENDOR_NAME, I.MWP_CODE, I.MAT_CODE, I.M_TYPE, I.MATERIAL,
-                 NVL(I.GRADE,'UNKNOWN') AS GRADE, NVL(I.TYPE,'UNKNOWN') AS TYPE
-          FROM TEMP_V5_MATL_VENDOR_MAIN_HIST V
-          JOIN (SELECT S2.*
-                  FROM (SELECT X.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY X.VENDOR, X.M_TYPE, X.MATERIAL,
-                                                NVL(X.GRADE,'UNKNOWN'), NVL(X.TYPE,'UNKNOWN')
-                                   ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                            X.SPEC_ID DESC) AS RN_GAP
-                          FROM MAT_SPEC_INFO X) S2
-                 WHERE S2.RN_GAP = 1) I ON I.VENDOR = V.REPRSN_VENDOR_NAME
-          WHERE V.USE_YN = 'Y'
-      ) S
-      ON (
-          T.VENDOR = S.ORIGIN_VENDOR_NAME
-          AND T.M_TYPE = S.M_TYPE
-          AND T.MATERIAL = S.MATERIAL
-          AND NVL(T.GRADE,'UNKNOWN') = S.GRADE
-          AND NVL(T.TYPE,'UNKNOWN') = S.TYPE
-      )
-      WHEN MATCHED THEN UPDATE SET
-          T.MWP_CODE = S.MWP_CODE,
-          T.MATL_CODE = S.MAT_CODE
-      WHERE T.MWP_CODE IS NULL
-
-  - table: "MAT_CYLINDER_MNGT_HIST"
-    sql: |
-      MERGE INTO MAT_CYLINDER_MNGT_HIST T
-      USING (
-          SELECT V.ORIGIN_VENDOR_NAME, I.MWP_CODE, I.MAT_CODE, I.M_TYPE, I.MATERIAL,
-                 NVL(I.GRADE,'UNKNOWN') AS GRADE, NVL(I.TYPE,'UNKNOWN') AS TYPE
-          FROM TEMP_V5_MATL_VENDOR_MAIN_HIST V
-          JOIN (SELECT S2.*
-                  FROM (SELECT X.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY X.VENDOR, X.M_TYPE, X.MATERIAL,
-                                                NVL(X.GRADE,'UNKNOWN'), NVL(X.TYPE,'UNKNOWN')
-                                   ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                            X.SPEC_ID DESC) AS RN_GAP
-                          FROM MAT_SPEC_INFO X) S2
-                 WHERE S2.RN_GAP = 1) I ON I.VENDOR = V.REPRSN_VENDOR_NAME
-          WHERE V.USE_YN = 'Y'
-      ) S
-      ON (
-          T.VENDOR = S.ORIGIN_VENDOR_NAME
-          AND T.M_TYPE = S.M_TYPE
-          AND T.MATERIAL = S.MATERIAL
-          AND NVL(T.GRADE,'UNKNOWN') = S.GRADE
-          AND NVL(T.TYPE,'UNKNOWN') = S.TYPE
-      )
-      WHEN MATCHED THEN UPDATE SET
-          T.MWP_CODE = S.MWP_CODE,
-          T.MATL_CODE = S.MAT_CODE
-      WHERE T.MWP_CODE IS NULL
-
-  - table: "MATL_EXPIRE_MAIL_HIST"
-    sql: |
-      MERGE INTO MATL_EXPIRE_MAIL_HIST T
-      USING (
-          SELECT V.ORIGIN_VENDOR_NAME, I.MWP_CODE, I.MAT_CODE, I.M_TYPE, I.MATERIAL,
-                 NVL(I.GRADE,'UNKNOWN') AS GRADE, NVL(I.TYPE,'UNKNOWN') AS TYPE
-          FROM TEMP_V5_MATL_VENDOR_MAIN_HIST V
-          JOIN (SELECT S2.*
-                  FROM (SELECT X.*,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY X.VENDOR, X.M_TYPE, X.MATERIAL,
-                                                NVL(X.GRADE,'UNKNOWN'), NVL(X.TYPE,'UNKNOWN')
-                                   ORDER BY CASE WHEN X.MWP_CODE IS NULL OR X.MWP_CODE = '-' THEN 1 ELSE 0 END,
-                                            X.SPEC_ID DESC) AS RN_GAP
-                          FROM MAT_SPEC_INFO X) S2
-                 WHERE S2.RN_GAP = 1) I ON I.VENDOR = V.REPRSN_VENDOR_NAME
-          WHERE V.USE_YN = 'Y'
-      ) S
-      ON (
-          T.MATL_VENDOR_NAME = S.ORIGIN_VENDOR_NAME
-          AND T.MATL_GROUP_NAME = S.M_TYPE
-          AND T.MATL_NAME = S.MATERIAL
-          AND NVL(T.MATL_GRADE,'UNKNOWN') = S.GRADE
-          AND NVL(T.MATL_TYPE,'UNKNOWN') = S.TYPE
-      )
-      WHEN MATCHED THEN UPDATE SET
-          T.MWP_CODE = S.MWP_CODE,
-          T.MATL_CODE = S.MAT_CODE
-      WHERE T.MWP_CODE IS NULL  
-	  
-step_no: "22"
-step_name: "WARNING_HIST_PARAM_CODE_MERGE"
-source_db: "dbaas"
-target_db: "dbaas"
-exec_type: "MERGE"
-result_type: "ROWCOUNT"    # MERGE형 → 검증 로직 없음 (성공=PASS)
-# 2026-08 순서 변경 (구 Step14-3): 과거 사명으로 남아있던 WARNING_HIST 행은
-# Step21(과거 사명 소급)이 MWP_CODE를 채워주기 전까지 WH.MWP_CODE = SI.MWP_CODE
-# 조인 자체가 안 되어 PARAM_CODE가 못 채워짐. 그래서 Step21 이후, 전체 이관의
-# 맨 마지막 단계로 이동함 (개발팀 검증 과정에서 확정).
-depends_on: ["14-2", "21"]
-
-# ── MERGE (ORA-30926 방지: USING 서브쿼리를 GROUP BY로 묶어 ────
-#    WH 비즈니스 키당 정확히 1행만 나오도록 구조적으로 보장) ──
-# ※ 이 GROUP BY는 방어로직이 아니라 MERGE 실행 자체를 위한 필수 구조입니다.
-#    (SD 중복 매칭 시 ORA-30926으로 즉시 실패하므로 없으면 MERGE가 아예 안 돌아감)
-merge_sql: |
-  MERGE INTO MAT_WARNING_HIST T
-  USING (
-      SELECT WH.M_TYPE, WH.VENDOR, WH.MATERIAL, WH.GRADE, WH.TYPE,
-             WH.PARAMETER, WH.LOT_NO, WH.CYLINDER_NO,
-             MIN(SD.PARAM_CODE) AS PARAM_CODE
-      FROM MAT_WARNING_HIST WH
-      INNER JOIN MAT_SPEC_INFO SI ON WH.MWP_CODE = SI.MWP_CODE
-      INNER JOIN MAT_SPEC_DETAIL SD ON SI.SPEC_ID = SD.SPEC_ID
-             AND WH.PARAMETER = SD.PARAMETER
-      WHERE SD.PARAM_CODE IS NOT NULL
-      GROUP BY WH.M_TYPE, WH.VENDOR, WH.MATERIAL, WH.GRADE, WH.TYPE,
-               WH.PARAMETER, WH.LOT_NO, WH.CYLINDER_NO
-  ) S ON (
-          T.M_TYPE        = S.M_TYPE
-      AND T.VENDOR        = S.VENDOR
-      AND T.MATERIAL      = S.MATERIAL
-      AND T.GRADE         = S.GRADE
-      AND T.TYPE          = S.TYPE
-      AND T.PARAMETER     = S.PARAMETER
-      AND T.LOT_NO        = S.LOT_NO
-      AND NVL(T.CYLINDER_NO, 'NULL') = NVL(S.CYLINDER_NO, 'NULL')
-  )
-  WHEN MATCHED THEN
-      UPDATE SET
-                  T.PARAM_CODE = S.PARAM_CODE	  
-				  
-				  
-				  
+    # 검증: 대상 범위 안에서 MWP_CODE 가 확인되는데도 코드가 비어 있는 행 수 (0 이어야 PASS)
+    verify_sql: |
+      SELECT COUNT(*)
+        FROM WP_MATL_MAIN_SPEC A
+       INNER JOIN WP_MATL_MAIN_SUB_CRITR SC
+               ON A.DIVSN_TYPE = SC.DIVSN_TYPE
+              AND A.MATL_CODE = SC.MATL_CODE
+              AND A.SPEC_NO_ID = SC.SPEC_NO_ID
+       INNER JOIN WP_MATL_SUPLR_CTRL S
+               ON SC.MATL_CODE = S.MATL_ID
+              AND SC.SPEC_NO_ID = S.SPEC_NO_ID
+              AND A.VENDOR_ID = S.VENDOR_ID
+              AND S.USE_TYPE != 'D'
+       INNER JOIN MATL_MWP_CODE_MST C
+               ON S.MATL_ID = C.MATL_CODE
+              AND S.VENDOR_ID = C.VENDOR_ID
+              AND S.MWP_CODE = C.MWP_CODE
+       WHERE A.PARAM_CODE IS NULL
+         AND NOT (A.USE_TYPE = 'D' AND A.DIVSN_TYPE = 'MEM'
+                  AND (   (A.MATL_CODE = '0204-009019' AND A.SPEC_NO_ID = 'KMA02781-014' AND A.VENDOR_ID = 'DONGWOO_002')
+                       OR (A.MATL_CODE = '0204-010120' AND A.SPEC_NO_ID = 'AMS29501-002' AND A.VENDOR_ID = 'SST0000_001')))
+         AND SC.STATUS_SEG NOT IN ('001', '006', '009', '010')
+         AND (    SC.STATUS_SEG IN ('002', '003', '005', '008')
+               OR SC.SPEC_NO_ID IN ('TEMP_SPEC', 'TEMP_MGMT_LINE') )
+    verify_pass_condition: "== 0"
+    verify_type: "NULL_CHECK"
