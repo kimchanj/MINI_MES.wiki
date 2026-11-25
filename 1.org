@@ -1,104 +1,58 @@
 /* =====================================================================
-   MAT_ITEM DR vs DBaaS 건수 차이 검증
-   [A] DBaaS에서 실행
-   [B] DR에서 실행
-   [C] DBaaS에서 실행 (DB Link 있을 때) - DR_LINK 를 실제 링크명으로 변경
-   [D] DR에서 실행 (DB Link 없을 때 대안)
+   MAT_ITEM vs MIG_MAT_ITEM 비교 (DBaaS에서 실행, DB Link 불필요)
    ===================================================================== */
 
+-- 1. 건수
+SELECT 'MAT_ITEM' AS TBL, COUNT(*) AS CNT FROM MAT_ITEM
+UNION ALL
+SELECT 'MIG_MAT_ITEM', COUNT(*) FROM MIG_MAT_ITEM;
 
-/* ---------------------------------------------------------------------
-   [A] DBaaS에서 실행
-   --------------------------------------------------------------------- */
-
--- A-1. 기본 통계
-SELECT COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID, MAX(ACT_DATE) AS MAX_ACT
-  FROM MAT_ITEM;
-
--- A-2. M_TYPE별 건수 (정상이라면 Step 16 대상 15개 M_TYPE이 DR보다 각 +2건)
-SELECT M_TYPE, COUNT(*) AS CNT
-  FROM MAT_ITEM
- GROUP BY M_TYPE
- ORDER BY M_TYPE;
-
--- A-3. Step 16이 넣은 행 (CIS_CODE, MWP_CODE 각 15건이면 정상)
-SELECT ITEM_NAME, COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID
-  FROM MAT_ITEM
- WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE')
- GROUP BY ITEM_NAME;
-
-
-/* ---------------------------------------------------------------------
-   [B] DR에서 실행
-   --------------------------------------------------------------------- */
-
--- B-1. 기본 통계
-SELECT COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID, MAX(ACT_DATE) AS MAX_ACT
-  FROM MAT_ITEM;
-
--- B-2. M_TYPE별 건수
-SELECT M_TYPE, COUNT(*) AS CNT
-  FROM MAT_ITEM
- GROUP BY M_TYPE
- ORDER BY M_TYPE;
-
--- B-3. CIS_CODE, MWP_CODE 행 (DR에도 있는지)
-SELECT ITEM_NAME, COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID
-  FROM MAT_ITEM
- WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE')
- GROUP BY ITEM_NAME;
-
-
-/* ---------------------------------------------------------------------
-   [C] DBaaS에서 실행 (DR로 DB Link가 있을 때)
-       DR_LINK 를 실제 DB Link 이름으로 바꿔서 실행
-   --------------------------------------------------------------------- */
-
--- C-1. DR에는 있고 DBaaS에는 없는 행 (11/8 이후 DR에 추가된 행 후보, 기대 91건)
+-- 2. 전체 컬럼 기준 차이 (중복 행도 건수로 비교)
+--    T_CNT = MAT_ITEM 건수, M_CNT = MIG_MAT_ITEM 건수
+--    기대: Step 16의 30건(T_CNT=1, M_CNT=0) + 설명되지 않는 18건 정도
 SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM@DR_LINK
-MINUS
-SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM;
-
--- C-2. DBaaS에는 있고 DR에는 없는 행 (Step 16의 30건이면 정상, 기대 30건)
-SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM
-MINUS
-SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM@DR_LINK;
-
--- C-3. ITEM_ID 충돌 점검: 같은 ITEM_ID인데 내용이 다른 행 (0건이어야 안전)
-SELECT D.ITEM_ID
-     , D.M_TYPE   AS DR_M_TYPE,    D.ITEM_NAME AS DR_ITEM_NAME,    D.SKIND AS DR_SKIND
-     , T.M_TYPE   AS DBAAS_M_TYPE, T.ITEM_NAME AS DBAAS_ITEM_NAME, T.SKIND AS DBAAS_SKIND
-  FROM MAT_ITEM@DR_LINK D
- INNER JOIN MAT_ITEM T
-         ON T.ITEM_ID = D.ITEM_ID
- WHERE NVL(D.M_TYPE, '~')   <> NVL(T.M_TYPE, '~')
-    OR NVL(D.ITEM_NAME, '~') <> NVL(T.ITEM_NAME, '~')
-    OR NVL(D.SKIND, '~')     <> NVL(T.SKIND, '~')
- ORDER BY D.ITEM_ID;
-
--- C-4. DR 신규 행 중 DBaaS Step 16 ID 구간(DBaaS의 현재 MAX_ID 이하)과 겹치는 ITEM_ID 확인
-SELECT D.ITEM_ID, D.M_TYPE, D.ITEM_NAME
-  FROM MAT_ITEM@DR_LINK D
- WHERE D.ITEM_ID IN (SELECT ITEM_ID FROM MAT_ITEM WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE'))
- ORDER BY D.ITEM_ID;
-
-
-/* ---------------------------------------------------------------------
-   [D] DR에서 실행 (DB Link가 없을 때 대안)
-   --------------------------------------------------------------------- */
-
--- D-1. 11/8 이후 등록된 행 후보 (ACT_DATE가 등록일 성격이라는 가정이라 정확하지 않을 수 있음)
-SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM
- WHERE ACT_DATE >= DATE '2026-11-08'
+     , SUM(CASE WHEN SRC = 'T' THEN 1 ELSE 0 END) AS T_CNT
+     , SUM(CASE WHEN SRC = 'M' THEN 1 ELSE 0 END) AS M_CNT
+  FROM (
+        SELECT 'T' AS SRC, M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME FROM MAT_ITEM
+        UNION ALL
+        SELECT 'M' AS SRC, M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME FROM MIG_MAT_ITEM
+       )
+ GROUP BY M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+HAVING SUM(CASE WHEN SRC = 'T' THEN 1 ELSE 0 END) <> SUM(CASE WHEN SRC = 'M' THEN 1 ELSE 0 END)
  ORDER BY ITEM_ID;
 
--- D-2. ITEM_ID가 DBaaS의 MAX_ID 근처인 행 (DBaaS A-1의 MAX_ID 값을 아래 :DBAAS_MAX_ID에 넣어서 실행)
+-- 3. 2번 결과 중 Step 16이 넣은 행을 뺀 나머지 (설명되지 않는 18건 후보)
 SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM MAT_ITEM
- WHERE ITEM_ID > (:DBAAS_MAX_ID - 30)
- ORDER BY ITEM_ID;
+  FROM MAT_ITEM T
+ WHERE NOT EXISTS (SELECT 1 FROM MIG_MAT_ITEM M
+                    WHERE M.ITEM_ID = T.ITEM_ID
+                      AND NVL(M.M_TYPE, '~')    = NVL(T.M_TYPE, '~')
+                      AND NVL(M.ITEM_NAME, '~') = NVL(T.ITEM_NAME, '~'))
+   AND T.ITEM_NAME NOT IN ('CIS_CODE', 'MWP_CODE')
+ ORDER BY T.ITEM_ID;
+
+-- 4. MIG에는 있고 MAT_ITEM에는 없는 행 (0건이어야 정상)
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MIG_MAT_ITEM M
+ WHERE NOT EXISTS (SELECT 1 FROM MAT_ITEM T
+                    WHERE T.ITEM_ID = M.ITEM_ID
+                      AND NVL(T.M_TYPE, '~')    = NVL(M.M_TYPE, '~')
+                      AND NVL(T.ITEM_NAME, '~') = NVL(M.ITEM_NAME, '~'))
+ ORDER BY M.ITEM_ID;
+
+-- 5. ITEM_ID 중복 여부 (양쪽)
+SELECT 'MAT_ITEM' AS TBL, ITEM_ID, COUNT(*) AS CNT FROM MAT_ITEM GROUP BY ITEM_ID HAVING COUNT(*) > 1
+UNION ALL
+SELECT 'MIG_MAT_ITEM', ITEM_ID, COUNT(*) FROM MIG_MAT_ITEM GROUP BY ITEM_ID HAVING COUNT(*) > 1;
+
+-- 6. 두 테이블의 마지막 통계 시점과 변경 이력 (적재 시점 추정용)
+SELECT TABLE_NAME, NUM_ROWS, LAST_ANALYZED
+  FROM USER_TABLES
+ WHERE TABLE_NAME IN ('MAT_ITEM', 'MIG_MAT_ITEM');
+
+EXEC DBMS_STATS.FLUSH_DATABASE_MONITORING_INFO;
+
+SELECT TABLE_NAME, INSERTS, UPDATES, DELETES, TRUNCATED, TIMESTAMP
+  FROM USER_TAB_MODIFICATIONS
+ WHERE TABLE_NAME IN ('MAT_ITEM', 'MIG_MAT_ITEM');
