@@ -1,171 +1,104 @@
--- DBaaS 100932
-SELECT COUNT(1) FROM MAT_ITEM;
-
--- DR 100993
-SELECT COUNT(1) FROM MAT_ITEM;
-
-
-step_no: "16"
-step_name: "MAT_ITEM_CODE_ADD"
-source_db: "dbaas"
-target_db: "dbaas"
-target_table: "MAT_ITEM"
-exec_type: "FULL"
-result_type: "COUNT"    # 검증 로직 없음 (성공=PASS)
-depends_on: []     # 완전 독립
-
-# ── 원칙1: INSERT 컬럼 명시 ────────────────────────────────
-insert_cis_code_sql: |
-  INSERT INTO MAT_ITEM (M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME)
-  SELECT M_TYPE, (SELECT MAX(ITEM_ID) FROM MAT_ITEM) + ROWNUM AS ITEM_ID,
-         ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM (
-      SELECT M_TYPE, 'CIS_CODE' AS ITEM_NAME, 'SH' AS SKIND,
-             (SELECT NVL(MAX(POS),0)+1 FROM MAT_ITEM WHERE SKIND IN ('SH','CO') AND M_TYPE = A.M_TYPE) AS POS,
-             SYSDATE AS ACT_DATE, NULL SUBITEM_NAME
-      FROM MAT_ITEM A
-      WHERE M_TYPE IN
-        (
-         'PLATING'
-        ,'PRECURSOR'
-        ,'PAD'
-        ,'INTERLAYER'
-        ,'PI'
-        ,'ARC'
-        ,'WAFER_300'
-        ,'WAFER'
-        ,'TARGET'
-        ,'SOG'
-        ,'PR'
-        ,'SLURRY'
-        ,'CHEMICAL'
-        ,'GAS'
-        ,'CARRIER_WAFER'
-        )
-      GROUP BY M_TYPE
-    ) SRC
-
-insert_mwp_code_sql: |
-  INSERT INTO MAT_ITEM (M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME)
-  SELECT M_TYPE, (SELECT MAX(ITEM_ID) FROM MAT_ITEM) + ROWNUM AS ITEM_ID,
-         ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM (
-      SELECT M_TYPE, 'MWP_CODE' AS ITEM_NAME, 'SH' AS SKIND,
-             (SELECT NVL(MAX(POS),0)+1 FROM MAT_ITEM WHERE SKIND IN ('SH','CO') AND M_TYPE = A.M_TYPE) AS POS,
-             SYSDATE AS ACT_DATE, NULL SUBITEM_NAME
-      FROM MAT_ITEM A
-       WHERE M_TYPE IN
-        (
-         'PLATING'
-        ,'PRECURSOR'
-        ,'PAD'
-        ,'INTERLAYER'
-        ,'PI'
-        ,'ARC'
-        ,'WAFER_300'
-        ,'WAFER'
-        ,'TARGET'
-        ,'SOG'
-        ,'PR'
-        ,'SLURRY'
-        ,'CHEMICAL'
-        ,'GAS'
-        ,'CARRIER_WAFER'
-        )
-      GROUP BY M_TYPE
-  ) SRC
+/* =====================================================================
+   MAT_ITEM DR vs DBaaS 건수 차이 검증
+   [A] DBaaS에서 실행
+   [B] DR에서 실행
+   [C] DBaaS에서 실행 (DB Link 있을 때) - DR_LINK 를 실제 링크명으로 변경
+   [D] DR에서 실행 (DB Link 없을 때 대안)
+   ===================================================================== */
 
 
-SELECT M_TYPE, (SELECT MAX(ITEM_ID) FROM MAT_ITEM) + ROWNUM AS ITEM_ID,
-         ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM (
-      SELECT M_TYPE, 'CIS_CODE' AS ITEM_NAME, 'SH' AS SKIND,
-             (SELECT NVL(MAX(POS),0)+1 FROM MAT_ITEM WHERE SKIND IN ('SH','CO') AND M_TYPE = A.M_TYPE) AS POS,
-             SYSDATE AS ACT_DATE, NULL SUBITEM_NAME
-      FROM MAT_ITEM A
-      WHERE M_TYPE IN
-        (
-         'PLATING'
-        ,'PRECURSOR'
-        ,'PAD'
-        ,'INTERLAYER'
-        ,'PI'
-        ,'ARC'
-        ,'WAFER_300'
-        ,'WAFER'
-        ,'TARGET'
-        ,'SOG'
-        ,'PR'
-        ,'SLURRY'
-        ,'CHEMICAL'
-        ,'GAS'
-        ,'CARRIER_WAFER'
-        )
-      GROUP BY M_TYPE
-    ) SRC
-    
-    /*
-     M_TYPE	ITEM_ID	ITEM_NAME	SKIND	POS	ACT_DATE	SUBITEM_NAME
-ARC	1,000,111	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-CARRIER_WAFER	1,000,112	CIS_CODE	SH	26	2026-11-25 10:01:09.000	[NULL]
-CHEMICAL	1,000,113	CIS_CODE	SH	21	2026-11-25 10:01:09.000	[NULL]
-GAS	1,000,114	CIS_CODE	SH	30	2026-11-25 10:01:09.000	[NULL]
-INTERLAYER	1,000,115	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-PAD	1,000,116	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-PI	1,000,117	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-PLATING	1,000,118	CIS_CODE	SH	21	2026-11-25 10:01:09.000	[NULL]
-PR	1,000,119	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-PRECURSOR	1,000,120	CIS_CODE	SH	26	2026-11-25 10:01:09.000	[NULL]
-SLURRY	1,000,121	CIS_CODE	SH	19	2026-11-25 10:01:09.000	[NULL]
-SOG	1,000,122	CIS_CODE	SH	22	2026-11-25 10:01:09.000	[NULL]
-TARGET	1,000,123	CIS_CODE	SH	21	2026-11-25 10:01:09.000	[NULL]
-WAFER	1,000,124	CIS_CODE	SH	23	2026-11-25 10:01:09.000	[NULL]
-WAFER_300	1,000,125	CIS_CODE	SH	26	2026-11-25 10:01:09.000	[NULL]
-      */
-    
-    
-SELECT M_TYPE, (SELECT MAX(ITEM_ID) FROM MAT_ITEM) + ROWNUM AS ITEM_ID,
-         ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
-  FROM (
-      SELECT M_TYPE, 'MWP_CODE' AS ITEM_NAME, 'SH' AS SKIND,
-             (SELECT NVL(MAX(POS),0)+1 FROM MAT_ITEM WHERE SKIND IN ('SH','CO') AND M_TYPE = A.M_TYPE) AS POS,
-             SYSDATE AS ACT_DATE, NULL SUBITEM_NAME
-      FROM MAT_ITEM A
-       WHERE M_TYPE IN
-        (
-         'PLATING'
-        ,'PRECURSOR'
-        ,'PAD'
-        ,'INTERLAYER'
-        ,'PI'
-        ,'ARC'
-        ,'WAFER_300'
-        ,'WAFER'
-        ,'TARGET'
-        ,'SOG'
-        ,'PR'
-        ,'SLURRY'
-        ,'CHEMICAL'
-        ,'GAS'
-        ,'CARRIER_WAFER'
-        )
-      GROUP BY M_TYPE
-  ) SRC    
-  /*
-   M_TYPE	ITEM_ID	ITEM_NAME	SKIND	POS	ACT_DATE	SUBITEM_NAME
-ARC	1,000,111	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-CARRIER_WAFER	1,000,112	MWP_CODE	SH	26	2026-11-25 10:01:33.000	[NULL]
-CHEMICAL	1,000,113	MWP_CODE	SH	21	2026-11-25 10:01:33.000	[NULL]
-GAS	1,000,114	MWP_CODE	SH	30	2026-11-25 10:01:33.000	[NULL]
-INTERLAYER	1,000,115	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-PAD	1,000,116	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-PI	1,000,117	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-PLATING	1,000,118	MWP_CODE	SH	21	2026-11-25 10:01:33.000	[NULL]
-PR	1,000,119	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-PRECURSOR	1,000,120	MWP_CODE	SH	26	2026-11-25 10:01:33.000	[NULL]
-SLURRY	1,000,121	MWP_CODE	SH	19	2026-11-25 10:01:33.000	[NULL]
-SOG	1,000,122	MWP_CODE	SH	22	2026-11-25 10:01:33.000	[NULL]
-TARGET	1,000,123	MWP_CODE	SH	21	2026-11-25 10:01:33.000	[NULL]
-WAFER	1,000,124	MWP_CODE	SH	23	2026-11-25 10:01:33.000	[NULL]
-WAFER_300	1,000,125	MWP_CODE	SH	26	2026-11-25 10:01:33.000	[NULL] 
-    */
+/* ---------------------------------------------------------------------
+   [A] DBaaS에서 실행
+   --------------------------------------------------------------------- */
+
+-- A-1. 기본 통계
+SELECT COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID, MAX(ACT_DATE) AS MAX_ACT
+  FROM MAT_ITEM;
+
+-- A-2. M_TYPE별 건수 (정상이라면 Step 16 대상 15개 M_TYPE이 DR보다 각 +2건)
+SELECT M_TYPE, COUNT(*) AS CNT
+  FROM MAT_ITEM
+ GROUP BY M_TYPE
+ ORDER BY M_TYPE;
+
+-- A-3. Step 16이 넣은 행 (CIS_CODE, MWP_CODE 각 15건이면 정상)
+SELECT ITEM_NAME, COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID
+  FROM MAT_ITEM
+ WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE')
+ GROUP BY ITEM_NAME;
+
+
+/* ---------------------------------------------------------------------
+   [B] DR에서 실행
+   --------------------------------------------------------------------- */
+
+-- B-1. 기본 통계
+SELECT COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID, MAX(ACT_DATE) AS MAX_ACT
+  FROM MAT_ITEM;
+
+-- B-2. M_TYPE별 건수
+SELECT M_TYPE, COUNT(*) AS CNT
+  FROM MAT_ITEM
+ GROUP BY M_TYPE
+ ORDER BY M_TYPE;
+
+-- B-3. CIS_CODE, MWP_CODE 행 (DR에도 있는지)
+SELECT ITEM_NAME, COUNT(*) AS CNT, MIN(ITEM_ID) AS MIN_ID, MAX(ITEM_ID) AS MAX_ID
+  FROM MAT_ITEM
+ WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE')
+ GROUP BY ITEM_NAME;
+
+
+/* ---------------------------------------------------------------------
+   [C] DBaaS에서 실행 (DR로 DB Link가 있을 때)
+       DR_LINK 를 실제 DB Link 이름으로 바꿔서 실행
+   --------------------------------------------------------------------- */
+
+-- C-1. DR에는 있고 DBaaS에는 없는 행 (11/8 이후 DR에 추가된 행 후보, 기대 91건)
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM@DR_LINK
+MINUS
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM;
+
+-- C-2. DBaaS에는 있고 DR에는 없는 행 (Step 16의 30건이면 정상, 기대 30건)
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM
+MINUS
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM@DR_LINK;
+
+-- C-3. ITEM_ID 충돌 점검: 같은 ITEM_ID인데 내용이 다른 행 (0건이어야 안전)
+SELECT D.ITEM_ID
+     , D.M_TYPE   AS DR_M_TYPE,    D.ITEM_NAME AS DR_ITEM_NAME,    D.SKIND AS DR_SKIND
+     , T.M_TYPE   AS DBAAS_M_TYPE, T.ITEM_NAME AS DBAAS_ITEM_NAME, T.SKIND AS DBAAS_SKIND
+  FROM MAT_ITEM@DR_LINK D
+ INNER JOIN MAT_ITEM T
+         ON T.ITEM_ID = D.ITEM_ID
+ WHERE NVL(D.M_TYPE, '~')   <> NVL(T.M_TYPE, '~')
+    OR NVL(D.ITEM_NAME, '~') <> NVL(T.ITEM_NAME, '~')
+    OR NVL(D.SKIND, '~')     <> NVL(T.SKIND, '~')
+ ORDER BY D.ITEM_ID;
+
+-- C-4. DR 신규 행 중 DBaaS Step 16 ID 구간(DBaaS의 현재 MAX_ID 이하)과 겹치는 ITEM_ID 확인
+SELECT D.ITEM_ID, D.M_TYPE, D.ITEM_NAME
+  FROM MAT_ITEM@DR_LINK D
+ WHERE D.ITEM_ID IN (SELECT ITEM_ID FROM MAT_ITEM WHERE ITEM_NAME IN ('CIS_CODE', 'MWP_CODE'))
+ ORDER BY D.ITEM_ID;
+
+
+/* ---------------------------------------------------------------------
+   [D] DR에서 실행 (DB Link가 없을 때 대안)
+   --------------------------------------------------------------------- */
+
+-- D-1. 11/8 이후 등록된 행 후보 (ACT_DATE가 등록일 성격이라는 가정이라 정확하지 않을 수 있음)
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM
+ WHERE ACT_DATE >= DATE '2026-11-08'
+ ORDER BY ITEM_ID;
+
+-- D-2. ITEM_ID가 DBaaS의 MAX_ID 근처인 행 (DBaaS A-1의 MAX_ID 값을 아래 :DBAAS_MAX_ID에 넣어서 실행)
+SELECT M_TYPE, ITEM_ID, ITEM_NAME, SKIND, POS, ACT_DATE, SUBITEM_NAME
+  FROM MAT_ITEM
+ WHERE ITEM_ID > (:DBAAS_MAX_ID - 30)
+ ORDER BY ITEM_ID;
