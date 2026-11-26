@@ -1,3 +1,16 @@
+<select id="getItemID" parameterType="java.util.HashMap" resultType="java.util.HashMap">
+        SELECT 	/* YMS-kmymsetl-EtlMatRegShipData-getItemID-20160727-isjeoun.id */
+            TO_CHAR(MAX(ITEM_ID))    ITEM_ID
+             ,TO_CHAR(COUNT(1))        CNT
+        FROM
+            MAT_ITEM
+        WHERE 1 = 1
+          AND M_TYPE          = #{M_TYPE}
+          AND SKIND           = 'DA'
+          AND ITEM_NAME       = UPPER(#{ITEM_NAME})
+          AND SUBITEM_NAME    = UPPER(#{SUBITEM_NAME})
+    </select>
+
  <insert id="insertMatItem" parameterType="java.util.HashMap">
         INSERT	/* YMS-kmymsetl-EtlMatRegShipData-insertMatItem-20160727-isjeoun.id */
         INTO MAT_ITEM (
