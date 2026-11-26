@@ -1,33 +1,11 @@
-<select id="getItemID" parameterType="java.util.HashMap" resultType="java.util.HashMap">
-        SELECT 	/* YMS-kmymsetl-EtlMatRegShipData-getItemID-20160727-isjeoun.id */
-            TO_CHAR(MAX(ITEM_ID))    ITEM_ID
-             ,TO_CHAR(COUNT(1))        CNT
-        FROM
-            MAT_ITEM
-        WHERE 1 = 1
-          AND M_TYPE          = #{M_TYPE}
-          AND SKIND           = 'DA'
-          AND ITEM_NAME       = UPPER(#{ITEM_NAME})
-          AND SUBITEM_NAME    = UPPER(#{SUBITEM_NAME})
-    </select>
+안녕하세요.
 
- <insert id="insertMatItem" parameterType="java.util.HashMap">
-        INSERT	/* YMS-kmymsetl-EtlMatRegShipData-insertMatItem-20160727-isjeoun.id */
-        INTO MAT_ITEM (
-                            M_TYPE
-                          ,ITEM_ID
-                          ,ITEM_NAME
-                          ,SUBITEM_NAME
-                          ,SKIND
-                          ,POS
-                          ,ACT_DATE)
-        SELECT
-            #{M_TYPE}
-             ,SEQ_ITEM_ID.NEXTVAL
-             ,UPPER(#{ITEM_NAME})
-             ,UPPER(#{SUBITEM_NAME})
-             ,'DA'
-             ,999
-             ,SYSDATE
-        FROM DUAL
-    </insert>
+오늘부로 프로젝트에서 철수하게 되어 인사드립니다.
+
+그동안 함께하며 많은 것을 배우고 경험할 수 있었습니다. 함께해 주신 모든 분께 감사드립니다.
+
+앞으로도 모두 건강하시고, 하시는 일마다 좋은 결실이 있기를 바랍니다.
+
+그동안 감사했습니다.
+
+김찬중 드림.
